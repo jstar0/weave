@@ -40,6 +40,7 @@ from weave.trace_server.errors import (
     InvalidRequest,
     NotFoundError,
     ObjectDeletedError,
+    ObjectNameTypeCollision,
 )
 from weave.trace_server.feedback import (
     TABLE_FEEDBACK,
@@ -77,6 +78,7 @@ from weave.trace_server.trace_server_common import (
     digest_is_content_hash,
     digest_is_version_like,
     empty_str_to_none,
+    eval_run_refs_from_call,
     get_nested_key,
     get_prediction_inputs,
     hydrate_calls_with_feedback,
@@ -86,6 +88,10 @@ from weave.trace_server.trace_server_common import (
     scorer_read_res_from_obj,
     set_nested_key,
 )
+from weave.trace_server.trace_server_interface import (
+    EvaluateModelArgs,
+    RescoringArgs,
+)
 from weave.trace_server.ttl_settings import (
     RETENTION_DAYS_NO_TTL,
     compute_expire_at,
@@ -93,7 +99,6 @@ from weave.trace_server.ttl_settings import (
 )
 from weave.trace_server.validation import object_id_validator
 from weave.trace_server.workers.evaluate_model_worker.evaluate_model_worker import (
-    EvaluateModelArgs,
     EvaluateModelDispatcher,
 )
 
@@ -1911,6 +1916,7 @@ class SqliteTraceServer(tsi.FullTraceServerInterface):
         # Validate
         object_id_validator(object_id)
 
+        kind = get_kind(processed_val)
         with self.lock:
             if self._obj_exists(cursor, project_id, object_id, digest):
                 # Even on dedup: move "latest" alias to this digest.
@@ -1920,6 +1926,14 @@ class SqliteTraceServer(tsi.FullTraceServerInterface):
                 )
                 conn.commit()
                 return tsi.ObjCreateRes(digest=digest, object_id=object_id)
+
+            self._reject_obj_name_type_collision(
+                cursor=cursor,
+                project_id=project_id,
+                object_id=object_id,
+                kind=kind,
+                new_base_object_class=digest_result.base_object_class,
+            )
 
             # Use IMMEDIATE transaction to acquire write lock immediately, preventing
             # race conditions where concurrent transactions read stale version_index values.
@@ -1960,7 +1974,7 @@ class SqliteTraceServer(tsi.FullTraceServerInterface):
                     project_id,
                     object_id,
                     datetime.datetime.now().isoformat(),
-                    get_kind(processed_val),
+                    kind,
                     digest_result.base_object_class,
                     digest_result.leaf_object_class,
                     json.dumps([]),
@@ -1991,6 +2005,40 @@ class SqliteTraceServer(tsi.FullTraceServerInterface):
         if return_row is None:
             return False
         return return_row[0] > 0
+
+    def _reject_obj_name_type_collision(
+        self,
+        cursor: sqlite3.Cursor,
+        project_id: str,
+        object_id: str,
+        kind: str,
+        new_base_object_class: str | None,
+    ) -> None:
+        """Reject obj_create when (project_id, object_id) already exists with a
+        different base_object_class. Names are bound to one type per project
+        (WB-30574). Weave refs do not carry type, so allowing same-name
+        different-type would make refs ambiguous.
+        """
+        cursor.execute(
+            """
+            SELECT DISTINCT base_object_class
+            FROM objects
+            WHERE project_id = ?
+                AND object_id = ?
+                AND kind = ?
+                AND deleted_at IS NULL
+            """,
+            (project_id, object_id, kind),
+        )
+        existing_classes = [row[0] for row in cursor.fetchall()]
+        mismatched = [c for c in existing_classes if c != new_base_object_class]
+        if mismatched:
+            raise ObjectNameTypeCollision(
+                object_id=object_id,
+                kind=kind,
+                new_base_object_class=new_base_object_class,
+                existing_base_object_classes=mismatched,
+            )
 
     def _mark_existing_objects_as_not_latest(
         self, cursor: sqlite3.Cursor, project_id: str, object_id: str
@@ -2543,8 +2591,9 @@ class SqliteTraceServer(tsi.FullTraceServerInterface):
 
         res = self.table_query_stats_batch(batch_req)
 
-        if len(res.tables) != 1:
-            raise RuntimeError("Unexpected number of results", res)
+        if len(res.tables) == 0:
+            logger.warning("No table_query_stats results for digest %s", req.digest)
+            return tsi.TableQueryStatsRes(count=0)
 
         count = res.tables[0].count
         return tsi.TableQueryStatsRes(count=count)
@@ -2696,7 +2745,9 @@ class SqliteTraceServer(tsi.FullTraceServerInterface):
         query = query.limit(req.limit).offset(req.offset)
         prepared = query.prepare(database_type="sqlite")
         r = cursor.execute(prepared.sql, prepared.parameters)
-        result = TABLE_FEEDBACK.tuples_to_rows(r.fetchall(), prepared.fields)
+        result = TABLE_FEEDBACK.tuples_to_rows(
+            r.fetchall(), prepared.fields, database_type="sqlite"
+        )
         return tsi.FeedbackQueryRes(result=result)
 
     def feedback_purge(self, req: tsi.FeedbackPurgeReq) -> tsi.FeedbackPurgeRes:
@@ -2716,6 +2767,10 @@ class SqliteTraceServer(tsi.FullTraceServerInterface):
         return tsi.FeedbackPurgeRes()
 
     def feedback_replace(self, req: tsi.FeedbackReplaceReq) -> tsi.FeedbackReplaceRes:
+        # Validate the replacement payload before purging — if validation
+        # rejects we want the old row preserved, not destroyed.
+        create_req = tsi.FeedbackCreateReq(**req.model_dump(exclude={"feedback_id"}))
+        validate_feedback_create_req(create_req, self)
         purge_request = tsi.FeedbackPurgeReq(
             project_id=req.project_id,
             query={
@@ -2728,7 +2783,6 @@ class SqliteTraceServer(tsi.FullTraceServerInterface):
             },
         )
         self.feedback_purge(purge_request)
-        create_req = tsi.FeedbackCreateReq(**req.model_dump(exclude={"feedback_id"}))
         create_result = self.feedback_create(create_req)
 
         return tsi.FeedbackReplaceRes(
@@ -2855,7 +2909,9 @@ class SqliteTraceServer(tsi.FullTraceServerInterface):
         query = query.limit(req.limit).offset(req.offset)
         prepared = query.prepare(database_type="sqlite")
         result = cursor.execute(prepared.sql, prepared.parameters)
-        rows = LLM_TOKEN_PRICES_TABLE.tuples_to_rows(result.fetchall(), prepared.fields)
+        rows = LLM_TOKEN_PRICES_TABLE.tuples_to_rows(
+            result.fetchall(), prepared.fields, database_type="sqlite"
+        )
         return tsi.CostQueryRes(results=rows)
 
     def cost_purge(self, req: tsi.CostPurgeReq) -> tsi.CostPurgeRes:
@@ -3160,6 +3216,40 @@ class SqliteTraceServer(tsi.FullTraceServerInterface):
             )
         )
         return tsi.EvaluateModelRes(call_id=call_id)
+
+    def rescore(self, req: tsi.RescoreReq) -> tsi.RescoreRes:
+        """Rescore an existing evaluation run with different scorer(s).
+
+        Allocates a new evaluation_run_id and dispatches the rescore worker;
+        the worker is the sole owner of the new call's lifecycle (emits
+        call_start at the top of the job and call_end at the bottom). See
+        the matching docstring on the ClickHouse implementation for the
+        ownership invariant — call_start and call_end must originate from
+        the same client/process so the CallBatchProcessor can pair them.
+
+        The SDK path (``weave/evaluation/rescore.py``) keeps using
+        ``evaluation_run_create`` directly because in that path the SDK is
+        the owner: it emits start AND end from a single client.
+        """
+        if self._evaluate_model_dispatcher is None:
+            raise ValueError("Evaluate model dispatcher is not set")
+        if req.wb_user_id is None:
+            raise ValueError("wb_user_id is required")
+
+        new_evaluation_run_id = generate_id()
+        self._evaluate_model_dispatcher.dispatch(
+            RescoringArgs(
+                project_id=req.project_id,
+                source_evaluation_run_id=req.source_evaluation_run_id,
+                scorer_refs=req.scorer_refs,
+                wb_user_id=req.wb_user_id,
+                new_evaluation_run_id=new_evaluation_run_id,
+            )
+        )
+        return tsi.RescoreRes(
+            call_id=new_evaluation_run_id,
+            evaluation_run_id=new_evaluation_run_id,
+        )
 
     def evaluation_status(
         self, req: tsi.EvaluationStatusReq
@@ -3912,6 +4002,17 @@ class SqliteTraceServer(tsi.FullTraceServerInterface):
         """Create an evaluation run as a call with special attributes."""
         evaluation_run_id = generate_id()
 
+        # Build attributes — include source_evaluation_run_id if this is a rescore run
+        weave_attrs: dict = {
+            constants.EVALUATION_RUN_ATTR_KEY: "true",
+            constants.EVALUATION_RUN_EVALUATION_ATTR_KEY: req.evaluation,
+            constants.EVALUATION_RUN_MODEL_ATTR_KEY: req.model,
+        }
+        if req.source_evaluation_run_id:
+            weave_attrs[constants.EVALUATION_RUN_SOURCE_ATTR_KEY] = (
+                req.source_evaluation_run_id
+            )
+
         # Start a call to represent the evaluation run
         call_start_req = tsi.CallStartReq(
             start=tsi.StartedCallSchemaForInsert(
@@ -3921,11 +4022,7 @@ class SqliteTraceServer(tsi.FullTraceServerInterface):
                 op_name=constants.EVALUATION_RUN_OP_NAME,
                 started_at=datetime.datetime.now(datetime.timezone.utc),
                 attributes={
-                    constants.WEAVE_ATTRIBUTES_NAMESPACE: {
-                        constants.EVALUATION_RUN_ATTR_KEY: "true",
-                        constants.EVALUATION_RUN_EVALUATION_ATTR_KEY: req.evaluation,
-                        constants.EVALUATION_RUN_MODEL_ATTR_KEY: req.model,
-                    }
+                    constants.WEAVE_ATTRIBUTES_NAMESPACE: weave_attrs,
                 },
                 inputs={
                     "self": req.evaluation,
@@ -3952,18 +4049,22 @@ class SqliteTraceServer(tsi.FullTraceServerInterface):
 
         call = call_res.call
         attributes = call.attributes.get(constants.WEAVE_ATTRIBUTES_NAMESPACE, {})
+        evaluation_ref, model_ref = eval_run_refs_from_call(call, attributes)
 
         # Determine status
         status = determine_call_status(call)
 
         return tsi.EvaluationRunReadRes(
             evaluation_run_id=call.id,
-            evaluation=attributes.get(constants.EVALUATION_RUN_EVALUATION_ATTR_KEY, ""),
-            model=attributes.get(constants.EVALUATION_RUN_MODEL_ATTR_KEY, ""),
+            evaluation=evaluation_ref,
+            model=model_ref,
             status=status,
             started_at=call.started_at,
             finished_at=call.ended_at,
             summary=call.summary,
+            source_evaluation_run_id=attributes.get(
+                constants.EVALUATION_RUN_SOURCE_ATTR_KEY
+            ),
         )
 
     def evaluation_run_list(

@@ -950,6 +950,26 @@ def test_trace_call_query_filter_wb_run_ids(client, no_autoflush):
 
         assert len(inner_res.calls) == exp_count
 
+    # Bare run ids are qualified to the query's entity/project, so they resolve
+    # to the same calls as their fully-qualified form (and can be mixed).
+    for wb_run_ids, exp_count in [
+        (["test-run-1"], call_spec_1.total_calls),
+        ([full_wb_run_id_1], call_spec_1.total_calls),
+        (
+            ["test-run-1", full_wb_run_id_2],
+            call_spec_1.total_calls + call_spec_2.total_calls,
+        ),
+    ]:
+        got = list(client.get_calls(filter=tsi.CallsFilter(wb_run_ids=wb_run_ids)))
+        assert len(got) == exp_count
+        stats = get_client_trace_server(client).calls_query_stats(
+            tsi.CallsQueryStatsReq(
+                project_id=get_client_project_id(client),
+                filter=tsi.CallsFilter(wb_run_ids=wb_run_ids),
+            )
+        )
+        assert stats.count == exp_count
+
 
 # Flaky against ClickHouse in CI: read-after-write visibility lag means a
 # calls_query right after flush can miss just-written rows. Rerun to absorb it.
@@ -1042,29 +1062,34 @@ def test_trace_call_query_timings(client, no_autoflush):
     even_later = later + datetime.timedelta(seconds=1)
 
     num_calls = 100
-
-    # Create calls with controlled timing - mock only datetime.datetime.now()
     call_index = 0
 
-    def mock_now(*args, **kwargs):
-        nonlocal call_index
-        # Each create_call increments the index once at the start
-        # Return the appropriate time based on which call we're processing
+    def pick_now() -> datetime.datetime:
         if call_index <= num_calls - 3:  # calls 0-97 get 'now'
             return now
         elif call_index == num_calls - 2:  # call 98 gets 'later'
             return later
-        else:  # call 99 gets 'even_later'
-            return even_later
+        return even_later  # call 99 gets 'even_later'
 
-    with mock.patch(
-        "weave.trace.weave_client.datetime.datetime"
-    ) as mock_datetime_class:
-        # Mock only the .now() method, keep everything else as-is
-        mock_datetime_class.now = mock.Mock(side_effect=mock_now)
-        # Preserve other datetime functionality
-        mock_datetime_class.side_effect = datetime.datetime
+    # Subclass real datetime rather than a MagicMock so concurrent batch-processor
+    # threads running `isinstance(x, datetime.datetime)` during this window don't
+    # hit "arg 2 must be a type".
+    class MockDatetime(datetime.datetime):
+        @classmethod
+        def now(cls, tz: datetime.tzinfo | None = None) -> "MockDatetime":
+            t = pick_now()
+            return cls(
+                t.year,
+                t.month,
+                t.day,
+                t.hour,
+                t.minute,
+                t.second,
+                t.microsecond,
+                tzinfo=t.tzinfo,
+            )
 
+    with mock.patch("weave.trace.weave_client.datetime.datetime", MockDatetime):
         for i in range(num_calls):
             call_index = i
             client.create_call("y", {"a": i})
@@ -3451,11 +3476,14 @@ def test_object_with_char_limit(client):
     # we sanitize the name
     assert obj.ref.name == name
 
+    # Use a distinct name for the raw obj_create path: re-using `name` would
+    # collide with the SDK publish above (Custom-typed -> untyped), which the
+    # server now rejects (WB-30574).
     create_req = tsi.ObjCreateReq.model_validate(
         {
             "obj": {
                 "project_id": client.project_id,
-                "object_id": name,
+                "object_id": "r" * CHAR_LIMIT,
                 "val": {"1": 1},
             }
         }
@@ -3476,7 +3504,7 @@ def test_object_with_char_over_limit(client):
         {
             "obj": {
                 "project_id": client.project_id,
-                "object_id": name,
+                "object_id": "r" * (CHAR_LIMIT + 1),
                 "val": {"1": 1},
             }
         }
@@ -4897,6 +4925,74 @@ def test_calls_query_stats_with_limit(client):
     result = calls_stats(limit=1, include_total_storage_size=True)
     assert result.count == 1
     assert result.total_storage_size_bytes is not None
+
+
+def test_calls_query_stats_started_at_window_excludes_deletes(client):
+    """A started_at lower-bound count must match across backends and exclude
+    soft-deleted calls and orphaned call-ends. On ClickHouse this exercises the
+    windowed distinct-id fast path; on SQLite it exercises the reference
+    implementation, so equal results pin the optimization to the GROUP BY
+    semantics.
+    """
+
+    @weave.op
+    def stats_window_op() -> int:
+        return 1
+
+    for _ in range(3):
+        stats_window_op()
+
+    project_id = get_client_project_id(client)
+    all_calls = client.get_calls()
+    assert len(all_calls) == 3
+
+    def count(literal_seconds: int) -> int:
+        query = tsi.Query(
+            **{
+                "$expr": {
+                    "$gt": [{"$getField": "started_at"}, {"$literal": literal_seconds}]
+                }
+            }
+        )
+        return client.server.calls_query_stats(
+            tsi.CallsQueryStatsReq(project_id=project_id, query=query)
+        ).count
+
+    def unfiltered_count() -> int:
+        # No query -> exercises the flat distinct-id fast path (Pattern 3).
+        return client.server.calls_query_stats(
+            tsi.CallsQueryStatsReq(project_id=project_id)
+        ).count
+
+    # Lower bound in the distant past counts every (non-deleted) call.
+    assert count(1) == 3
+    assert unfiltered_count() == 3
+    # Lower bound in the far future counts nothing.
+    assert count(99999999999) == 0
+
+    # Deleting a call removes it from both counts (delete exclusion).
+    client.server.calls_delete(
+        tsi.CallsDeleteReq(project_id=project_id, call_ids=[all_calls[0].id])
+    )
+    assert count(1) == 2
+    assert unfiltered_count() == 2
+
+    # An orphaned call-end (end row, no start) carries started_at since #6933 but
+    # has no op_name; the op_name guard must keep it out of both fast-path counts.
+    now = datetime.datetime.now(tz=datetime.timezone.utc)
+    client.server.call_end(
+        tsi.CallEndReq(
+            end=tsi.EndedCallSchemaForInsert(
+                project_id=project_id,
+                id=generate_id(),
+                started_at=now,
+                ended_at=now,
+                summary={},
+            )
+        )
+    )
+    assert count(1) == 2
+    assert unfiltered_count() == 2
 
 
 @pytest.mark.parametrize(

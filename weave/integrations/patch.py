@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import importlib
 import sys
+import threading
 from collections.abc import Callable
 from importlib.abc import MetaPathFinder
 
 from weave.trace.autopatch import IntegrationSettings
+from weave.trace.settings import should_use_otel_v2
 
 # Integrations that have actually been patched. Prevents double-patching
 # when libraries are imported multiple times.
@@ -35,6 +37,9 @@ _SUPPRESSED_INTEGRATIONS: set[str] = set()
 # Global reference to the import hook, so we can unregister it if needed
 _IMPORT_HOOK: WeaveImportHook | None = None
 
+# Guards _PATCHED_INTEGRATIONS, _IMPORT_HOOK, and attempt_patch calls.
+_PATCH_LOCK = threading.RLock()
+
 
 def _patch_integration(
     *,
@@ -51,23 +56,33 @@ def _patch_integration(
         triggering_symbols: Symbols to add to _PATCHED_INTEGRATIONS on success (e.g. ["openai"])
         settings: Optional integration settings
     """
-    # Skip if already patched, or if another integration has claimed this
-    # symbol (and ours should defer).
-    if any(
-        name in _PATCHED_INTEGRATIONS or name in _SUPPRESSED_INTEGRATIONS
-        for name in triggering_symbols
-    ):
-        return
+    # Double-checked locking: pre-check, import_module outside the lock to
+    # avoid nesting it under Python's per-module import locks, then re-check
+    # under the lock before mutating. Both checks also honor suppression — if
+    # another integration has claimed this symbol, we defer.
+    with _PATCH_LOCK:
+        if any(
+            name in _PATCHED_INTEGRATIONS or name in _SUPPRESSED_INTEGRATIONS
+            for name in triggering_symbols
+        ):
+            return
 
     if settings is None:
         settings = IntegrationSettings()
 
     module = importlib.import_module(module_path)
     patcher_func = getattr(module, patcher_func_getter_name)
+    patcher = patcher_func(settings)
 
-    if patcher_func(settings).attempt_patch():
-        for name in triggering_symbols:
-            _PATCHED_INTEGRATIONS.add(name)
+    with _PATCH_LOCK:
+        if any(
+            name in _PATCHED_INTEGRATIONS or name in _SUPPRESSED_INTEGRATIONS
+            for name in triggering_symbols
+        ):
+            return
+        if patcher.attempt_patch():
+            for name in triggering_symbols:
+                _PATCHED_INTEGRATIONS.add(name)
 
 
 def patch_openai(settings: IntegrationSettings | None = None) -> None:
@@ -86,6 +101,21 @@ def patch_openai(settings: IntegrationSettings | None = None) -> None:
         triggering_symbols=["openai"],
         settings=settings,
     )
+
+
+def _dispatch_openai() -> None:
+    """Implicit-patch entry for ``openai``.
+
+    Under ``WEAVE_USE_OTEL_V2`` (now the default), openai itself is NOT patched.
+    The Agents SDK integration is the system under observation and already
+    exposes the LLM call data via ``ResponseSpanData`` / ``GenerationSpanData`` —
+    instrumenting openai separately would dual-log every call from inside an
+    agent. Direct (non-agent) calls to ``openai.*`` are temporarily untraced in
+    OTel V2 mode.
+    """
+    if should_use_otel_v2():
+        return
+    patch_openai()
 
 
 def patch_anthropic(settings: IntegrationSettings | None = None) -> None:
@@ -262,6 +292,11 @@ def patch_notdiamond(settings: IntegrationSettings | None = None) -> None:
 
 def patch_fastmcp(settings: IntegrationSettings | None = None) -> None:
     """Enable Weave tracing for FastMCP (Model Context Protocol)."""
+    # Double-checked locking — see _patch_integration.
+    with _PATCH_LOCK:
+        if "mcp" in _PATCHED_INTEGRATIONS:
+            return
+
     from weave.integrations.fastmcp import (
         get_fastmcp_client_patcher,
         get_fastmcp_server_patcher,
@@ -269,10 +304,16 @@ def patch_fastmcp(settings: IntegrationSettings | None = None) -> None:
 
     if settings is None:
         settings = IntegrationSettings()
-    server_patched = get_fastmcp_server_patcher(settings).attempt_patch()
-    client_patched = get_fastmcp_client_patcher(settings).attempt_patch()
-    if server_patched or client_patched:
-        _PATCHED_INTEGRATIONS.add("mcp")
+    server_patcher = get_fastmcp_server_patcher(settings)
+    client_patcher = get_fastmcp_client_patcher(settings)
+
+    with _PATCH_LOCK:
+        if "mcp" in _PATCHED_INTEGRATIONS:
+            return
+        server_patched = server_patcher.attempt_patch()
+        client_patched = client_patcher.attempt_patch()
+        if server_patched or client_patched:
+            _PATCHED_INTEGRATIONS.add("mcp")
 
 
 def patch_nvidia(settings: IntegrationSettings | None = None) -> None:
@@ -296,13 +337,35 @@ def patch_smolagents(settings: IntegrationSettings | None = None) -> None:
 
 
 def patch_openai_agents(settings: IntegrationSettings | None = None) -> None:
-    """Enable Weave tracing for OpenAI Agents."""
+    """Enable Weave tracing for OpenAI Agents (calls-based processor)."""
     _patch_integration(
-        module_path="weave.integrations.openai_agents.openai_agents",
+        module_path="weave.integrations.openai_agents.patcher",
         patcher_func_getter_name="get_openai_agents_patcher",
         triggering_symbols=["openai_agents"],
         settings=settings,
     )
+
+
+def patch_openai_agents_otel(settings: IntegrationSettings | None = None) -> None:
+    """Enable Weave OTel tracing for OpenAI Agents (Agents-tab destination)."""
+    _patch_integration(
+        module_path="weave.integrations.openai_agents.patcher",
+        patcher_func_getter_name="get_openai_agents_otel_patcher",
+        triggering_symbols=["openai_agents_otel"],
+        settings=settings,
+    )
+
+
+def _dispatch_openai_agents() -> None:
+    """Implicit-patch entry: route to OTel processor when WEAVE_USE_OTEL_V2 is set.
+
+    Explicit ``patch_openai_agents()`` / ``patch_openai_agents_otel()`` calls
+    are unaffected — they always do exactly what their name says.
+    """
+    if should_use_otel_v2():
+        patch_openai_agents_otel()
+        return
+    patch_openai_agents()
 
 
 def patch_verdict(settings: IntegrationSettings | None = None) -> None:
@@ -336,7 +399,7 @@ def patch_autogen(settings: IntegrationSettings | None = None) -> None:
 
 
 def patch_claude_agent_sdk(settings: IntegrationSettings | None = None) -> None:
-    """Enable Weave tracing for Claude Agent SDK."""
+    """Enable Weave tracing for Claude Agent SDK (calls-based)."""
     _patch_integration(
         module_path="weave.integrations.claude_agent_sdk",
         patcher_func_getter_name="get_claude_agent_sdk_patcher",
@@ -345,21 +408,59 @@ def patch_claude_agent_sdk(settings: IntegrationSettings | None = None) -> None:
     )
 
 
+def patch_claude_agent_sdk_otel(settings: IntegrationSettings | None = None) -> None:
+    """Enable Weave OTel tracing for Claude Agent SDK (Agents-tab destination)."""
+    _patch_integration(
+        module_path="weave.integrations.claude_agent_sdk.otel_integration",
+        patcher_func_getter_name="get_claude_agent_sdk_otel_patcher",
+        triggering_symbols=["claude_agent_sdk_otel"],
+        settings=settings,
+    )
+
+
+def _dispatch_claude_agent_sdk() -> None:
+    """Implicit-patch entry: route to OTel variant when WEAVE_USE_OTEL_V2 is set.
+
+    Explicit ``patch_claude_agent_sdk()`` / ``patch_claude_agent_sdk_otel()``
+    calls are unaffected — they always do exactly what their name says.
+    """
+    if should_use_otel_v2():
+        patch_claude_agent_sdk_otel()
+        return
+    patch_claude_agent_sdk()
+
+
 def patch_langchain() -> None:
     """Enable Weave tracing for LangChain."""
+    # Double-checked locking — see _patch_integration.
+    with _PATCH_LOCK:
+        if "langchain" in _PATCHED_INTEGRATIONS:
+            return
+
     from weave.integrations.langchain.langchain import langchain_patcher
 
-    if langchain_patcher.attempt_patch():
-        _PATCHED_INTEGRATIONS.add("langchain")
-        _PATCHED_INTEGRATIONS.add("langchain_core")
+    with _PATCH_LOCK:
+        if "langchain" in _PATCHED_INTEGRATIONS:
+            return
+        if langchain_patcher.attempt_patch():
+            _PATCHED_INTEGRATIONS.add("langchain")
+            _PATCHED_INTEGRATIONS.add("langchain_core")
 
 
 def patch_llamaindex() -> None:
     """Enable Weave tracing for LlamaIndex."""
+    # Double-checked locking — see _patch_integration.
+    with _PATCH_LOCK:
+        if "llama_index" in _PATCHED_INTEGRATIONS:
+            return
+
     from weave.integrations.llamaindex.llamaindex import llamaindex_patcher
 
-    if llamaindex_patcher.attempt_patch():
-        _PATCHED_INTEGRATIONS.add("llama_index")
+    with _PATCH_LOCK:
+        if "llama_index" in _PATCHED_INTEGRATIONS:
+            return
+        if llamaindex_patcher.attempt_patch():
+            _PATCHED_INTEGRATIONS.add("llama_index")
 
 
 def patch_openai_realtime(settings: IntegrationSettings | None = None) -> None:
@@ -376,7 +477,7 @@ def patch_openai_realtime(settings: IntegrationSettings | None = None) -> None:
 # When a module is already imported, we'll automatically call its patch function
 
 INTEGRATION_MODULE_MAPPING: dict[str, Callable[[], None]] = {
-    "openai": patch_openai,
+    "openai": _dispatch_openai,
     "anthropic": patch_anthropic,
     "mistralai": patch_mistral,
     "groq": patch_groq,
@@ -400,8 +501,8 @@ INTEGRATION_MODULE_MAPPING: dict[str, Callable[[], None]] = {
     "mcp": patch_fastmcp,
     "langchain_nvidia_ai_endpoints": patch_nvidia,
     "smolagents": patch_smolagents,
-    "agents": patch_openai_agents,
-    "claude_agent_sdk": patch_claude_agent_sdk,
+    "agents": _dispatch_openai_agents,
+    "claude_agent_sdk": _dispatch_claude_agent_sdk,
     "verdict": patch_verdict,
     "verifiers": patch_verifiers,
     "autogen": patch_autogen,
@@ -562,27 +663,30 @@ def register_import_hook() -> None:
 
     global _IMPORT_HOOK  # noqa: PLW0603
 
-    # Only register if not already registered
-    if _IMPORT_HOOK is None:
-        _IMPORT_HOOK = WeaveImportHook()
-        # Insert at the beginning of meta_path to ensure we intercept imports early
-        sys.meta_path.insert(0, _IMPORT_HOOK)
+    with _PATCH_LOCK:
+        # Only register if not already registered
+        if _IMPORT_HOOK is None:
+            _IMPORT_HOOK = WeaveImportHook()
+            # Insert at the beginning of meta_path to ensure we intercept imports early
+            sys.meta_path.insert(0, _IMPORT_HOOK)
 
 
 def unregister_import_hook() -> None:
     """Unregister the import hook (useful for testing or cleanup)."""
     global _IMPORT_HOOK  # noqa: PLW0603
 
-    if _IMPORT_HOOK is not None:
-        try:
-            sys.meta_path.remove(_IMPORT_HOOK)
-        except ValueError:
-            pass  # Already removed
-        _IMPORT_HOOK = None
+    with _PATCH_LOCK:
+        if _IMPORT_HOOK is not None:
+            try:
+                sys.meta_path.remove(_IMPORT_HOOK)
+            except ValueError:
+                pass  # Already removed
+            _IMPORT_HOOK = None
 
 
 def reset_patched_integrations() -> None:
     """Reset the patched + suppressed integration sets (useful for testing)."""
     global _PATCHED_INTEGRATIONS, _SUPPRESSED_INTEGRATIONS  # noqa: PLW0603
-    _PATCHED_INTEGRATIONS = set()
-    _SUPPRESSED_INTEGRATIONS = set()
+    with _PATCH_LOCK:
+        _PATCHED_INTEGRATIONS = set()
+        _SUPPRESSED_INTEGRATIONS = set()
