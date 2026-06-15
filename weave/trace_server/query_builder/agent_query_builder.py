@@ -19,6 +19,8 @@ from typing import Any, NamedTuple, TypeAlias
 
 from weave.trace_server.agents import semconv
 from weave.trace_server.agents.constants import (
+    MAX_CONVERSATION_EVENTS,
+    OP_EXECUTE_TOOL,
     OP_INVOKE_AGENT,
     SEARCH_CONTENT_PREVIEW_CHARS,
     SPAN_GROUP_AGGREGATE_COLS,
@@ -1055,6 +1057,92 @@ def make_conversation_previews_query(
         SELECT s.conversation_id AS conversation_id,
                argMinIf(s.input_messages, s.started_at, length(s.input_messages) > 0) AS first_input_messages,
                argMaxIf(s.output_messages, s.ended_at, length(s.output_messages) > 0) AS last_output_messages
+        FROM spans s
+        WHERE {where}
+        GROUP BY conversation_id
+    """
+
+
+def _event_kind_sql(op_col: str) -> str:
+    """SQL expr mapping a span's ``operation_name`` to a ConversationEventKind.
+
+    A span-level approximation of the message-level chat taxonomy: agent
+    invocations and tool executions are classified directly; every other span
+    (LLM / content) is treated as assistant output. The leading per-turn
+    ``user`` event is synthesized client-side from trace boundaries, since
+    detecting the user prompt requires reading message bodies.
+    """
+    return (
+        "multiIf("
+        f"{op_col} = '{OP_INVOKE_AGENT}', 'agent', "
+        f"{op_col} = '{OP_EXECUTE_TOOL}', 'tool', "
+        "'assistant')"
+    )
+
+
+def make_conversation_events_query(
+    pb: ParamBuilder,
+    project_id: str,
+    conversation_ids: Collection[str],
+    *,
+    started_after: datetime.datetime | None = None,
+    started_before: datetime.datetime | None = None,
+    max_events: int = MAX_CONVERSATION_EVENTS,
+) -> str:
+    """Per-conversation events sequence for an explicit set of conversations.
+
+    Mirrors ``make_conversation_previews_query``: scoped to the page's already
+    computed ``conversation_id IN (...)`` so the scan is bounded by the
+    bloom-filter skip index plus the optional time range. Reads only narrow
+    scalar columns (no message bodies), so it stays cheap across a list page.
+
+    Returns one row per conversation with an ``events`` array of per-span
+    tuples ``(started_at, kind, trace_id, span_id, status_code, duration_ms)``
+    sorted by ``started_at`` and capped at ``max_events`` (the tail is dropped
+    beyond the cap). ``started_at`` is carried only as the sort key; the handler
+    ignores it when building ``AgentConversationEvent`` rows.
+    """
+    pid_slot = pb.add(project_id, param_type="String")
+    ids_slot = pb.add(list(conversation_ids), param_type="Array(String)")
+    where_conditions = [
+        _project_filter_sql("s.project_id", pid_slot),
+        f"s.conversation_id IN {ids_slot}",
+    ]
+    add_time_filters(
+        where_conditions,
+        pb,
+        started_after=started_after,
+        started_before=started_before,
+    )
+    where = " AND ".join(where_conditions)
+    # `max_events` is a trusted server-side int (not user input), so inlining it
+    # as the arraySlice length is injection-safe.
+    cap = int(max_events)
+    duration_ms = (
+        "if(s.ended_at > s.started_at, "
+        "toUnixTimestamp64Milli(s.ended_at) - toUnixTimestamp64Milli(s.started_at), "
+        "0)"
+    )
+    kind = _event_kind_sql("s.operation_name")
+    return f"""
+        SELECT s.conversation_id AS conversation_id,
+               arraySlice(
+                   arraySort(
+                       x -> x.1,
+                       groupArray(
+                           tuple(
+                               s.started_at,
+                               {kind},
+                               s.trace_id,
+                               s.span_id,
+                               s.status_code,
+                               {duration_ms}
+                           )
+                       )
+                   ),
+                   1,
+                   {cap}
+               ) AS events
         FROM spans s
         WHERE {where}
         GROUP BY conversation_id

@@ -10,6 +10,8 @@ import uuid
 import pytest
 
 from tests.trace_server.helpers import make_project_id as _make_project_id
+from weave.shared import refs_internal as ri
+from weave.trace_server import trace_server_interface as tsi
 from weave.trace_server.agents.helpers import genai_span_to_row
 from weave.trace_server.agents.schema import (
     ALL_SPAN_INSERT_COLUMNS,
@@ -31,6 +33,10 @@ from weave.trace_server.agents.types import (
     AgentSpanStatsReq,
     AgentSpanValueRef,
     AgentsQueryReq,
+)
+from weave.trace_server.interface.feedback_types import (
+    NOTE_FEEDBACK_TYPE,
+    REACTION_FEEDBACK_TYPE,
 )
 from weave.trace_server.interface.query import Query
 
@@ -325,6 +331,148 @@ def test_group_by_conversation_id_message_previews(ch_server):
     assert row.last_message is not None
     assert row.last_message.role == "assistant_message"
     assert row.last_message.text == "final reply"
+
+
+def _create_feedback(
+    ch_server,
+    project_id: str,
+    weave_ref: str,
+    feedback_type: str,
+    payload: dict,
+) -> None:
+    ch_server.feedback_create(
+        tsi.FeedbackCreateReq(
+            project_id=project_id,
+            weave_ref=weave_ref,
+            feedback_type=feedback_type,
+            payload=payload,
+            wb_user_id="test-user",
+        )
+    )
+
+
+def test_group_by_conversation_id_events_off_by_default(ch_server):
+    """Without include_events, conversation rows carry no events sequence —
+    the second query is only paid for when the flag is set.
+    """
+    project_id = _make_project_id("conv-events-off")
+    now = datetime.datetime.now(tz=datetime.timezone.utc)
+    conv = f"conv-{uuid.uuid4().hex[:8]}"
+    _insert_spans(
+        ch_server.ch_client,
+        [
+            _make_span(
+                project_id,
+                conversation_id=conv,
+                operation_name="invoke_agent",
+                started_at=now,
+                ended_at=now + datetime.timedelta(seconds=1),
+            )
+        ],
+    )
+
+    res = ch_server.agent_spans_query(
+        AgentSpansQueryReq(
+            project_id=project_id,
+            group_by=[AgentGroupByRef(source="column", key="conversation_id")],
+        )
+    )
+    row = {g.group_keys["conversation_id"]: g for g in res.groups}[conv]
+    assert row.events == []
+    assert row.events_feedback == []
+
+
+def test_group_by_conversation_id_events_and_feedback(ch_server):
+    """include_events attaches an ordered per-span events sequence (kinds
+    from operation_name, ERROR surfaced via status) plus turn-anchored feedback
+    markers with derived sentiment.
+    """
+    project_id = _make_project_id("conv-events")
+    now = datetime.datetime.now(tz=datetime.timezone.utc)
+    conv = f"conv-{uuid.uuid4().hex[:8]}"
+    trace_a = uuid.uuid4().hex
+    trace_b = uuid.uuid4().hex
+    tool_span = uuid.uuid4().hex[:16]
+
+    spans = [
+        # Turn A: an agent invocation, then two tool calls (the second errored).
+        _make_span(
+            project_id,
+            conversation_id=conv,
+            trace_id=trace_a,
+            operation_name="invoke_agent",
+            started_at=now,
+            ended_at=now + datetime.timedelta(seconds=1),
+        ),
+        _make_span(
+            project_id,
+            conversation_id=conv,
+            trace_id=trace_a,
+            span_id=tool_span,
+            operation_name="execute_tool",
+            tool_name="search",
+            started_at=now + datetime.timedelta(seconds=2),
+            ended_at=now + datetime.timedelta(seconds=3),
+        ),
+        _make_span(
+            project_id,
+            conversation_id=conv,
+            trace_id=trace_a,
+            operation_name="execute_tool",
+            tool_name="broken",
+            status_code="ERROR",
+            started_at=now + datetime.timedelta(seconds=4),
+            ended_at=now + datetime.timedelta(seconds=5),
+        ),
+        # Turn B: a later content span -> classified assistant.
+        _make_span(
+            project_id,
+            conversation_id=conv,
+            trace_id=trace_b,
+            operation_name="chat",
+            started_at=now + datetime.timedelta(seconds=6),
+            ended_at=now + datetime.timedelta(seconds=7),
+        ),
+    ]
+    _insert_spans(ch_server.ch_client, spans)
+
+    # Turn-level reaction (👍 -> positive) on turn A; a note on turn B.
+    turn_a_ref = ri.InternalAgentTurnRef(project_id=project_id, trace_id=trace_a).uri
+    turn_b_ref = ri.InternalAgentTurnRef(project_id=project_id, trace_id=trace_b).uri
+    _create_feedback(
+        ch_server, project_id, turn_a_ref, REACTION_FEEDBACK_TYPE, {"emoji": "👍"}
+    )
+    _create_feedback(
+        ch_server, project_id, turn_b_ref, NOTE_FEEDBACK_TYPE, {"note": "nice"}
+    )
+
+    res = ch_server.agent_spans_query(
+        AgentSpansQueryReq(
+            project_id=project_id,
+            group_by=[AgentGroupByRef(source="column", key="conversation_id")],
+            include_events=True,
+        )
+    )
+    row = {g.group_keys["conversation_id"]: g for g in res.groups}[conv]
+
+    # Ordered by started_at: agent, tool, tool(ERROR), assistant.
+    assert [(e.kind, e.status) for e in row.events] == [
+        ("agent", "OK"),
+        ("tool", "OK"),
+        ("tool", "ERROR"),
+        ("assistant", "OK"),
+    ]
+    # Events carry their turn (trace_id) for client-side marker positioning;
+    # tool span id round-trips.
+    assert row.events[0].trace_id == trace_a
+    assert row.events[-1].trace_id == trace_b
+    assert any(e.span_id == tool_span for e in row.events)
+
+    # Turn-anchored feedback markers with derived sentiment.
+    by_trace = {f.trace_id: f for f in row.events_feedback}
+    assert by_trace[trace_a].sentiment == "positive"
+    assert by_trace[trace_a].feedback_type == REACTION_FEEDBACK_TYPE
+    assert by_trace[trace_b].sentiment == "note"
 
 
 def test_group_by_conversation_id_filters_numeric_aggregates(ch_server):

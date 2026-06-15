@@ -11,7 +11,7 @@ import datetime
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias, TypeVar, cast, get_args
 
 from weave.shared import refs_internal as ri
 from weave.trace_server.agents.chat_view import (
@@ -39,6 +39,8 @@ from weave.trace_server.agents.types import (
     AGENT_CUSTOM_ATTR_SOURCE_VALUE_TYPES,
     AgentConversationChatReq,
     AgentConversationChatRes,
+    AgentConversationEvent,
+    AgentConversationEventFeedback,
     AgentConversationMessagePreview,
     AgentCustomAttrSchemaItem,
     AgentCustomAttrsSchemaReq,
@@ -66,12 +68,19 @@ from weave.trace_server.agents.types import (
     AgentVersionSchema,
     AgentVersionsQueryReq,
     AgentVersionsQueryRes,
+    ConversationEventKind,
+    ConversationEventSentiment,
     GenAIOTelExportReq,
     GenAIOTelExportRes,
     group_by_ref_alias,
 )
 from weave.trace_server.clickhouse.utilities import insert_with_empty_query_retry
 from weave.trace_server.datadog import record_db_insert
+from weave.trace_server.interface.feedback_types import (
+    NOTE_FEEDBACK_TYPE,
+    REACTION_FEEDBACK_TYPE,
+    RUNNABLE_FEEDBACK_TYPE_PREFIX,
+)
 from weave.trace_server.opentelemetry.genai_extraction import extract_genai_span
 from weave.trace_server.opentelemetry.helpers import AttributePathConflictError
 from weave.trace_server.opentelemetry.python_spans import Resource, Span
@@ -83,6 +92,7 @@ from weave.trace_server.query_builder.agent_query_builder import (
     make_agents_list_query,
     make_conversation_chat_spans_query,
     make_conversation_chat_turns_count_query,
+    make_conversation_events_query,
     make_conversation_previews_query,
     make_custom_attrs_schema_query,
     make_message_search_query,
@@ -182,6 +192,8 @@ class AgentQueryHandler:
             self._hydrate_group_distributions(req, groups, aliases[0])
         if _is_conversation_grouping(req.group_by):
             self._hydrate_conversation_previews(req, groups, aliases[0])
+            if req.include_events:
+                self._hydrate_conversation_events(req, groups, aliases[0])
         return AgentSpansQueryRes(groups=groups, total_count=total)
 
     def _hydrate_conversation_previews(
@@ -227,6 +239,105 @@ class AgentQueryHandler:
             preview = previews_by_conv.get(cid) if isinstance(cid, str) else None
             if preview is not None:
                 g.first_message, g.last_message = preview
+
+    def _hydrate_conversation_events(
+        self,
+        req: AgentSpansQueryReq,
+        groups: list[AgentSpanGroupRow],
+        group_alias: str,
+    ) -> None:
+        """Attach a per-conversation events sequence + feedback markers to rows.
+
+        Runs one bounded query scoped to the page's conversation_ids that reads
+        only scalar columns (no message bodies), then a single batched feedback
+        query for those conversations and their turns. Best-effort: failures are
+        swallowed so the events minimap never fails the list query.
+        """
+        conversation_ids: set[str] = set()
+        for g in groups:
+            cid = g.group_keys.get(group_alias)
+            if isinstance(cid, str) and cid:
+                conversation_ids.add(cid)
+        if not conversation_ids:
+            return
+        pb = ParamBuilder(PARAM_NAMESPACE)
+        sql = make_conversation_events_query(
+            pb,
+            req.project_id,
+            conversation_ids,
+            started_after=req.started_after,
+            started_before=req.started_before,
+        )
+        try:
+            rows = _rows_as_dicts(self._query(sql, pb.get_params()))
+        except Exception:
+            logger.exception("failed to hydrate conversation events")
+            return
+
+        events_by_conv: dict[str, list[AgentConversationEvent]] = {}
+        # Map each turn (trace_id) back to its conversation so turn-level
+        # feedback can be bucketed without a second lookup.
+        trace_to_conv: dict[str, str] = {}
+        for row in rows:
+            cid = safe_str(row.get("conversation_id"))
+            if not cid:
+                continue
+            events = _parse_conversation_events(row.get("events"))
+            events_by_conv[cid] = events
+            for event in events:
+                if event.trace_id:
+                    trace_to_conv.setdefault(event.trace_id, cid)
+
+        feedback_by_conv = self._fetch_conversation_events_feedback(
+            req.project_id, conversation_ids, trace_to_conv
+        )
+
+        for g in groups:
+            cid = g.group_keys.get(group_alias)
+            if not isinstance(cid, str):
+                continue
+            g.events = events_by_conv.get(cid, [])
+            g.events_feedback = feedback_by_conv.get(cid, [])
+
+    def _fetch_conversation_events_feedback(
+        self,
+        project_id: str,
+        conversation_ids: set[str],
+        trace_to_conv: dict[str, str],
+    ) -> dict[str, list[AgentConversationEventFeedback]]:
+        """Batch-fetch conversation- and turn-level feedback for one list page.
+
+        One feedback query covering every conversation + turn target on the
+        page; results are bucketed per conversation and shaped into positioned
+        markers (turn markers carry their trace_id; conversation-level markers
+        carry none). Step-level (span) feedback is intentionally not fetched —
+        markers are anchored to turns for the list view. Best-effort.
+        """
+        by_conv: dict[str, list[AgentConversationEventFeedback]] = {
+            cid: [] for cid in conversation_ids
+        }
+        try:
+            grouped = self._fetch_agent_feedback(
+                project_id=project_id,
+                conversation_ids=list(conversation_ids),
+                trace_ids=list(trace_to_conv),
+            )
+        except Exception:
+            logger.exception("failed to hydrate conversation events feedback")
+            return by_conv
+
+        for cid, items in grouped.by_conversation_id.items():
+            if cid in by_conv:
+                by_conv[cid].extend(
+                    _event_feedback_marker(raw, trace_id="") for raw in items
+                )
+        for tid, items in grouped.by_trace_id.items():
+            cid = trace_to_conv.get(tid)
+            if cid is not None and cid in by_conv:
+                by_conv[cid].extend(
+                    _event_feedback_marker(raw, trace_id=tid) for raw in items
+                )
+        return by_conv
 
     def spans_stats(self, req: AgentSpanStatsReq) -> AgentSpanStatsRes:
         """Return chart-ready aggregations over spans."""
@@ -910,6 +1021,72 @@ def _message_preview(
     if len(text) > CONVERSATION_PREVIEW_CHARS:
         text = text[:CONVERSATION_PREVIEW_CHARS].rstrip() + "…"
     return AgentConversationMessagePreview(role=role, text=text)
+
+
+# Set of valid events-event kinds, used to coerce unexpected SQL values to
+# "unknown" rather than letting Pydantic reject a whole best-effort row.
+_EVENT_KINDS: frozenset[str] = frozenset(get_args(ConversationEventKind))
+
+# Reaction emojis treated as negative sentiment for events markers; every
+# other reaction (👍, ❤️, 🎉, …) is treated as positive.
+_NEGATIVE_REACTION_EMOJIS: frozenset[str] = frozenset({"👎"})
+
+
+def _parse_conversation_events(raw: object) -> list[AgentConversationEvent]:
+    """Parse a conversation's ``events`` array into typed events.
+
+    Defensive: skips malformed tuples and coerces unknown kinds to "unknown" so
+    one bad row never breaks the best-effort events hydration. Tuple shape is
+    ``(started_at, kind, trace_id, span_id, status_code, duration_ms)``;
+    ``started_at`` was only the sort key and is dropped here.
+    """
+    if not isinstance(raw, (list, tuple)):
+        return []
+    events: list[AgentConversationEvent] = []
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) < 6:
+            continue
+        kind_raw = safe_str(item[1])
+        kind = cast(
+            ConversationEventKind,
+            kind_raw if kind_raw in _EVENT_KINDS else "unknown",
+        )
+        events.append(
+            AgentConversationEvent(
+                kind=kind,
+                trace_id=safe_str(item[2]),
+                span_id=safe_str(item[3]),
+                status=safe_str(item[4]),
+                duration_ms=safe_int(item[5]),
+            )
+        )
+    return events
+
+
+def _event_feedback_sentiment(
+    feedback_type: str, payload: object
+) -> ConversationEventSentiment:
+    """Map a feedback row to a coarse sentiment used to color its marker."""
+    if feedback_type == REACTION_FEEDBACK_TYPE:
+        emoji = payload.get("emoji") if isinstance(payload, dict) else None
+        return "negative" if emoji in _NEGATIVE_REACTION_EMOJIS else "positive"
+    if feedback_type == NOTE_FEEDBACK_TYPE:
+        return "note"
+    if feedback_type.startswith(RUNNABLE_FEEDBACK_TYPE_PREFIX):
+        return "score"
+    return "neutral"
+
+
+def _event_feedback_marker(
+    raw: dict[str, Any], *, trace_id: str
+) -> AgentConversationEventFeedback:
+    """Shape a raw feedback row into a positioned events feedback marker."""
+    feedback_type = safe_str(raw.get("feedback_type"))
+    return AgentConversationEventFeedback(
+        trace_id=trace_id,
+        sentiment=_event_feedback_sentiment(feedback_type, raw.get("payload")),
+        feedback_type=feedback_type,
+    )
 
 
 def _datetime_or_none(val: object) -> datetime.datetime | None:

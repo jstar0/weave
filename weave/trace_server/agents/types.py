@@ -603,6 +603,64 @@ class AgentConversationMessagePreview(BaseModel):
     text: str = ""
 
 
+ConversationEventKind = Literal[
+    "user",
+    "assistant",
+    "tool",
+    "agent",
+    "handoff",
+    "compaction",
+    "unknown",
+]
+"""Kind of a single conversation events event, mirroring the chat-view
+message taxonomy. Classified from span scalar columns (operation_name +
+status_code) on the cheap events path, not from message bodies."""
+
+
+ConversationEventSentiment = Literal[
+    "positive",
+    "negative",
+    "note",
+    "score",
+    "neutral",
+]
+"""Coarse sentiment of a feedback marker; drives its color on the client."""
+
+
+class AgentConversationEvent(BaseModel):
+    """One lightweight event in a conversation's events sequence.
+
+    Populated only when ``AgentSpansQueryReq.include_events`` is set, via a
+    bounded second query that reads span scalar columns only (no message
+    bodies). Events are ordered by ``started_at``, which approximates — but does
+    not exactly match — the detail chat view's parent/child tree-walk order.
+    """
+
+    kind: ConversationEventKind = "unknown"
+    # Raw span identifiers so client-side feedback markers can be positioned by
+    # turn (``trace_id``) or step (``span_id``).
+    trace_id: str = ""
+    span_id: str = ""
+    # Span status_code, e.g. "OK" / "ERROR" / "UNSET". "ERROR" overrides the
+    # kind color on the client.
+    status: str = ""
+    duration_ms: int = 0
+
+
+class AgentConversationEventFeedback(BaseModel):
+    """A feedback marker for a conversation's events sequence.
+
+    Positioned client-side by matching ``span_id`` (step-level) or ``trace_id``
+    (turn-level) against the events; ``sentiment`` drives the marker
+    color (👍 positive / 👎 negative / 📝 note / score).
+    """
+
+    trace_id: str = ""
+    span_id: str = ""
+    sentiment: ConversationEventSentiment = "neutral"
+    feedback_type: str = ""
+
+
 class AgentSpanGroupRow(BaseModel):
     """A single row in a grouped spans query response.
 
@@ -633,6 +691,13 @@ class AgentSpanGroupRow(BaseModel):
     # latest span carried no renderable message text.
     first_message: AgentConversationMessagePreview | None = None
     last_message: AgentConversationMessagePreview | None = None
+    # Per-conversation events sequence + feedback markers, populated only when
+    # AgentSpansQueryReq.include_events is set (conversation grouping only) via
+    # _hydrate_conversation_events. Empty otherwise.
+    events: list[AgentConversationEvent] = Field(default_factory=list)
+    events_feedback: list[AgentConversationEventFeedback] = Field(
+        default_factory=list
+    )
     metrics: dict[str, AgentSpanStatsCell] = Field(default_factory=dict)
     distributions: dict[str, AgentSpanGroupDistributionItem] = Field(
         default_factory=dict
@@ -663,6 +728,12 @@ class AgentSpansQueryReq(BaseModel):
     # etc.) in each row. Intended for single-trace detail fetches; do not set
     # for broad list queries.
     include_details: bool = False
+    # When true and grouping by conversation_id, attach a lightweight per-
+    # conversation events sequence (+ feedback markers) to each group row via
+    # a bounded second query reading scalar columns only. Powers the
+    # conversations-list events minimap. Ignored for non-conversation
+    # groupings; cheap enough for list pages, unlike include_details.
+    include_events: bool = False
     sort_by: list[AgentSortBy] | None = None
     limit: int = Field(
         default=DEFAULT_AGENT_QUERY_LIMIT, ge=0, le=MAX_AGENT_QUERY_LIMIT

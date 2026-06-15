@@ -41,6 +41,7 @@ from weave.trace_server.query_builder.agent_query_builder import (
     make_agents_list_query,
     make_conversation_chat_spans_query,
     make_conversation_chat_turns_count_query,
+    make_conversation_events_query,
     make_conversation_previews_query,
     make_custom_attrs_schema_query,
     make_message_search_query,
@@ -367,6 +368,46 @@ class TestMakeConversationPreviewsQuery:
         # wide message columns are read for an even smaller slice.
         assert "s.started_at >= {genai_2:DateTime64(6)}" in query
         assert "s.started_at < {genai_3:DateTime64(6)}" in query
+
+
+class TestMakeConversationEventsQuery:
+    def test_scoped_and_scalar_only(self) -> None:
+        pb = ParamBuilder("genai")
+        query = make_conversation_events_query(pb, "p1", ["conv-a", "conv-b"])
+        # Scoped to the page's conversation_ids, like the previews query.
+        assert "s.project_id = {genai_0:String}" in query
+        assert "s.conversation_id IN {genai_1:Array(String)}" in query
+        # Ordered, capped array of per-span tuples aliased as `events`.
+        assert "groupArray(" in query
+        assert "arraySort(" in query
+        assert "arraySlice(" in query
+        assert "AS events" in query
+        # Kind is classified from operation_name; ERROR comes from status_code.
+        assert "s.operation_name = 'invoke_agent', 'agent'" in query
+        assert "s.operation_name = 'execute_tool', 'tool'" in query
+        # Crucially, no wide message-body columns are read (that's what keeps it
+        # cheap enough for a list page, unlike the previews query).
+        assert "input_messages" not in query
+        assert "output_messages" not in query
+        params = pb.get_params()
+        assert params["genai_0"] == "p1"
+        assert params["genai_1"] == ["conv-a", "conv-b"]
+
+    def test_caps_event_count(self) -> None:
+        pb = ParamBuilder("genai")
+        query = make_conversation_events_query(pb, "p1", ["conv-a"], max_events=999)
+        # Cap is inlined (trusted server int) as the arraySlice length.
+        assert "999" in query
+
+    def test_applies_time_range(self) -> None:
+        pb = ParamBuilder("genai")
+        start = datetime.datetime(2024, 1, 1, tzinfo=datetime.timezone.utc)
+        end = datetime.datetime(2024, 1, 2, tzinfo=datetime.timezone.utc)
+        query = make_conversation_events_query(
+            pb, "p1", ["conv-a"], started_after=start, started_before=end
+        )
+        assert "s.started_at >= {genai_" in query
+        assert "s.started_at < {genai_" in query
 
 
 class TestMakeGroupedSpansCountQuery:
