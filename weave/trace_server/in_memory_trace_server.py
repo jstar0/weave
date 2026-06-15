@@ -47,6 +47,7 @@ from weave.shared.trace_server_interface_util import (
     wildcard_version_value_to_ref_prefix,
 )
 from weave.trace_server import constants, object_creation_utils, usage_utils
+from weave.trace_server import eval_results_helpers as eval_helpers
 from weave.trace_server import trace_server_interface as tsi
 from weave.trace_server.call_stats_helpers import validate_call_stats_range
 from weave.trace_server.calls_query_builder.stats_query_base import (
@@ -87,6 +88,7 @@ from weave.trace_server.interface.feedback_types import (
     MULTI_VALUE_FEEDBACK_TYPES,
     RUNNABLE_FEEDBACK_TYPE_PREFIX,
 )
+from weave.trace_server.methods.evaluation_status import evaluation_status
 from weave.trace_server.opentelemetry.helpers import AttributePathConflictError
 from weave.trace_server.opentelemetry.python_spans import Resource, Span
 from weave.trace_server.orm import Table, split_escaped_field_path
@@ -112,6 +114,10 @@ from weave.trace_server.trace_server_common import (
     op_name_matches,
     scorer_read_res_from_obj,
     set_nested_key,
+)
+from weave.trace_server.trace_server_interface import (
+    EvaluateModelArgs,
+    RescoringArgs,
 )
 from weave.trace_server.ttl_settings import (
     RETENTION_DAYS_NO_TTL,
@@ -4262,6 +4268,58 @@ class InMemoryTraceServer(tsi.FullTraceServerInterface):
     )
 
     # ------------------------------------------------------------------
+    # Evaluate model / rescore
+    # ------------------------------------------------------------------
+
+    def evaluate_model(self, req: tsi.EvaluateModelReq) -> tsi.EvaluateModelRes:
+        if self._evaluate_model_dispatcher is None:
+            raise ValueError("Evaluate model dispatcher is not set")
+        if req.wb_user_id is None:
+            raise ValueError("wb_user_id is required")
+        call_id = generate_id()
+        self._evaluate_model_dispatcher.dispatch(
+            EvaluateModelArgs(
+                project_id=req.project_id,
+                evaluation_ref=req.evaluation_ref,
+                model_ref=req.model_ref,
+                wb_user_id=req.wb_user_id,
+                evaluation_call_id=call_id,
+            )
+        )
+        return tsi.EvaluateModelRes(call_id=call_id)
+
+    def rescore(self, req: tsi.RescoreReq) -> tsi.RescoreRes:
+        if self._evaluate_model_dispatcher is None:
+            raise ValueError("Evaluate model dispatcher is not set")
+        if req.wb_user_id is None:
+            raise ValueError("wb_user_id is required")
+
+        new_evaluation_run_id = generate_id()
+        self._evaluate_model_dispatcher.dispatch(
+            RescoringArgs(
+                project_id=req.project_id,
+                source_evaluation_run_id=req.source_evaluation_run_id,
+                scorer_refs=req.scorer_refs,
+                wb_user_id=req.wb_user_id,
+                new_evaluation_run_id=new_evaluation_run_id,
+            )
+        )
+        return tsi.RescoreRes(
+            call_id=new_evaluation_run_id,
+            evaluation_run_id=new_evaluation_run_id,
+        )
+
+    def evaluation_status(
+        self, req: tsi.EvaluationStatusReq
+    ) -> tsi.EvaluationStatusRes:
+        return evaluation_status(self, req)
+
+    def calls_score(self, req: tsi.CallsScoreReq) -> tsi.CallsScoreRes:
+        # ClickHouse publishes to Kafka for async scoring; with no producer
+        # configured it raises exactly this error. The fake has no producer.
+        raise ValueError("Kafka producer is not set")
+
+    # ------------------------------------------------------------------
     # Object-class builder APIs (ops, datasets, scorers, evaluations,
     # models, evaluation runs, predictions, scores). These mirror the
     # backend implementations verbatim — they compose lower-level interface
@@ -5733,6 +5791,275 @@ class InMemoryTraceServer(tsi.FullTraceServerInterface):
         )
         self.calls_delete(calls_delete_req)
         return tsi.ScoreDeleteRes(num_deleted=len(req.score_ids))
+
+    def eval_results_query(
+        self, req: tsi.EvalResultsQueryReq
+    ) -> tsi.EvalResultsQueryRes:
+        """Return grouped prediction/trial/score data for evaluation results."""
+        eval_helpers.validate_eval_results_request(req)
+        eval_root_ids = eval_helpers.resolve_eval_root_ids(req)
+        if not eval_root_ids:
+            empty_summary = tsi.EvalResultsSummaryRes() if req.include_summary else None
+            return tsi.EvalResultsQueryRes(
+                rows=[], total_rows=0, summary=empty_summary, warnings=[]
+            )
+        all_calls = list(
+            self._calls_query_stream_for_eval_subtree(
+                req.project_id,
+                eval_root_ids,
+                include_children=req.include_predict_and_score_children,
+            )
+        )
+        if req.resolve_row_refs:
+            reader = lambda digests: self._table_rows_read_batch(
+                req.project_id, digests
+            )
+            eval_helpers.resolve_eval_inputs(all_calls, eval_root_ids, reader)
+        if not req.filters and not req.sort_by:
+            return eval_helpers.eval_results_query(self, req, eval_root_ids, all_calls)
+        return self._eval_results_query_sorted_filtered(req, eval_root_ids, all_calls)
+
+    @staticmethod
+    def _eval_row_field_values(
+        row: tsi.EvalResultsRow,
+        field_path: str,
+        scope_eval_call_id: str | None,
+    ) -> list[str]:
+        """Per-trial String values for a field, mirroring the CH builder's
+        JSON extraction (scores.* walks trial scores; inputs/output walk the
+        trial payloads; row_digest is scalar).
+        """
+        if field_path == "row_digest":
+            return [row.row_digest]
+        values: list[str] = []
+        for evaluation in row.evaluations:
+            if (
+                scope_eval_call_id is not None
+                and evaluation.evaluation_call_id != scope_eval_call_id
+            ):
+                continue
+            for trial in evaluation.trials:
+                if field_path.startswith("scores."):
+                    doc: Any = trial.scores
+                    parts = split_escaped_field_path(field_path[len("scores.") :])
+                elif field_path.startswith("output.") or field_path == "output":
+                    doc = trial.model_output
+                    parts = (
+                        split_escaped_field_path(field_path[len("output.") :])
+                        if field_path != "output"
+                        else []
+                    )
+                elif field_path.startswith("inputs.") or field_path == "inputs":
+                    doc = row.raw_data_row
+                    parts = (
+                        split_escaped_field_path(field_path[len("inputs.") :])
+                        if field_path != "inputs"
+                        else []
+                    )
+                else:
+                    raise InvalidRequest(
+                        f"Unsupported field: '{field_path}'. "
+                        "Supported prefixes: scores.*, inputs.*, output.*, row_digest."
+                    )
+                values.append(_ch_json_value(doc, parts))
+        return values
+
+    def _eval_results_row_matches(
+        self,
+        row: tsi.EvalResultsRow,
+        query: tsi.Query,
+        scope_eval_call_id: str | None,
+    ) -> bool:
+        def resolver(field_path: str, cast: str | None) -> Any:
+            values = self._eval_row_field_values(row, field_path, scope_eval_call_id)
+            # Filter expressions wrap the per-trial value with any().
+            value = next((v for v in values if v != ""), values[0] if values else "")
+            return _ch_cast_json_value(value, cast)
+
+        def operand_value(operand: Any, cast: str | None = None) -> Any:
+            if isinstance(operand, tsi_query.LiteralOperation):
+                return operand.literal_
+            if isinstance(operand, tsi_query.GetFieldOperator):
+                return resolver(operand.get_field_, cast)
+            if isinstance(operand, tsi_query.ConvertOperation):
+                inner = operand_value(operand.convert_.input)
+                if operand.convert_.to == "exists":
+                    return inner is not None
+                return _ch_cast_json_value(_ch_to_string(inner), operand.convert_.to)
+            return evaluate(operand)
+
+        def binary(lhs: Any, rhs: Any, op: str) -> Any:
+            lhs_cast = (
+                tsi_query.infer_literal_filter_cast(rhs)
+                if isinstance(rhs, tsi_query.LiteralOperation)
+                else None
+            )
+            rhs_cast = (
+                tsi_query.infer_literal_filter_cast(lhs)
+                if isinstance(lhs, tsi_query.LiteralOperation)
+                else None
+            )
+            return _ch_compare(
+                operand_value(lhs, lhs_cast), operand_value(rhs, rhs_cast), op
+            )
+
+        def evaluate(operation: Any) -> Any:
+            if isinstance(operation, tsi_query.AndOperation):
+                return all(_truthy(evaluate_operand(op)) for op in operation.and_)
+            if isinstance(operation, tsi_query.OrOperation):
+                return any(_truthy(evaluate_operand(op)) for op in operation.or_)
+            if isinstance(operation, tsi_query.NotOperation):
+                inner = evaluate_operand(operation.not_[0])
+                return None if inner is None else not _truthy(inner)
+            if isinstance(operation, tsi_query.EqOperation):
+                return binary(operation.eq_[0], operation.eq_[1], "eq")
+            if isinstance(operation, tsi_query.GtOperation):
+                return binary(operation.gt_[0], operation.gt_[1], "gt")
+            if isinstance(operation, tsi_query.GteOperation):
+                return binary(operation.gte_[0], operation.gte_[1], "gte")
+            if isinstance(operation, tsi_query.LtOperation):
+                return binary(operation.lt_[0], operation.lt_[1], "lt")
+            if isinstance(operation, tsi_query.LteOperation):
+                return binary(operation.lte_[0], operation.lte_[1], "lte")
+            if isinstance(operation, tsi_query.InOperation):
+                lhs = operand_value(operation.in_[0])
+                if lhs is None:
+                    return None
+                return any(
+                    _truthy(_ch_compare(lhs, operand_value(op), "eq"))
+                    for op in operation.in_[1]
+                )
+            if isinstance(operation, tsi_query.ContainsOperation):
+                return _ch_position(
+                    operand_value(operation.contains_.input),
+                    operand_value(operation.contains_.substr),
+                    bool(operation.contains_.case_insensitive),
+                )
+            raise TypeError(f"Unknown operation type: {operation}")
+
+        def evaluate_operand(operand: Any) -> Any:
+            if isinstance(
+                operand,
+                (
+                    tsi_query.LiteralOperation,
+                    tsi_query.GetFieldOperator,
+                    tsi_query.ConvertOperation,
+                ),
+            ):
+                return operand_value(operand)
+            return evaluate(operand)
+
+        return _truthy(evaluate(query.expr_))
+
+    def _eval_results_query_sorted_filtered(
+        self,
+        req: tsi.EvalResultsQueryReq,
+        eval_root_ids: list[str],
+        all_calls: list[tsi.CallSchema],
+    ) -> tsi.EvalResultsQueryRes:
+        """Sort/filter/paginate eval results, mirroring the ClickHouse CTE
+        query: filters wrap per-trial values with any(); score sorts use
+        avg(toFloat64OrNull(...)) with row_digest as the tiebreaker.
+        """
+        # ---- Fetch every grouped eval-results row ----
+        all_rows_req = tsi.EvalResultsQueryReq(
+            project_id=req.project_id,
+            evaluation_call_ids=req.evaluation_call_ids,
+            evaluation_run_ids=req.evaluation_run_ids,
+            require_intersection=False,
+            include_raw_data_rows=True,
+            resolve_row_refs=False,
+            include_rows=True,
+            include_summary=False,
+            include_predict_and_score_children=req.include_predict_and_score_children,
+            summary_require_intersection=None,
+            limit=None,
+            offset=0,
+        )
+        all_rows, _ = eval_helpers.eval_results_grouped_rows(
+            all_rows_req, eval_root_ids, all_calls
+        )
+
+        # ---- Apply per-evaluation filters ----
+        if req.filters:
+            for f in req.filters:
+                all_rows = [
+                    row
+                    for row in all_rows
+                    if self._eval_results_row_matches(
+                        row, f.query, f.evaluation_call_id
+                    )
+                ]
+
+        # ---- Keep only rows present in every evaluation (when intersecting) ----
+        if req.require_intersection and len(eval_root_ids) > 1:
+            eval_root_id_set = set(eval_root_ids)
+            all_rows = [
+                row
+                for row in all_rows
+                if eval_root_id_set.issubset(
+                    {e.evaluation_call_id for e in row.evaluations}
+                )
+            ]
+
+        # ---- Sort (score avg, or any() value), with row_digest as tiebreaker ----
+        if req.sort_by:
+            sort_terms: list[tuple[Any, str]] = []
+            for s in req.sort_by:
+                field_path = s.field
+
+                if field_path.startswith("scores."):
+
+                    def score_key(
+                        row: tsi.EvalResultsRow, _fp: str = field_path
+                    ) -> float | None:
+                        values = [
+                            parsed
+                            for v in self._eval_row_field_values(row, _fp, None)
+                            if (parsed := _ch_to_float64_or_null(v)) is not None
+                        ]
+                        if not values:
+                            return None
+                        return sum(values) / len(values)
+
+                    sort_terms.append((score_key, s.direction))
+                else:
+
+                    def any_key(
+                        row: tsi.EvalResultsRow, _fp: str = field_path
+                    ) -> str | None:
+                        values = self._eval_row_field_values(row, _fp, None)
+                        return next((v for v in values if v != ""), None)
+
+                    sort_terms.append((any_key, s.direction))
+            sort_terms.append((lambda row: row.row_digest, "asc"))
+            all_rows = _ch_sorted_by_terms(
+                all_rows, sort_terms, lambda row, key_fn: key_fn(row)
+            )
+        else:
+            all_rows.sort(key=lambda row: row.row_digest)
+
+        # ---- Paginate, resolve refs, and build the optional summary ----
+        total_rows = len(all_rows)
+        start = max(req.offset, 0)
+        end = start + req.limit if req.limit is not None else None
+        rows = all_rows[start:end] if req.include_rows else []
+        warnings: list[str] = []
+        if req.include_rows and req.include_raw_data_rows and req.resolve_row_refs:
+            warnings = eval_helpers.resolve_eval_row_refs(self, rows, req.project_id)
+
+        summary: tsi.EvalResultsSummaryRes | None = None
+        if req.include_summary:
+            eval_call_metadata = eval_helpers.fetch_eval_root_metadata(
+                self, req.project_id, eval_root_ids
+            )
+            summary = eval_helpers.compute_summary_from_rows(
+                all_rows, eval_call_metadata
+            )
+
+        return tsi.EvalResultsQueryRes(
+            rows=rows, total_rows=total_rows, summary=summary, warnings=warnings
+        )
 
 
 # ---------------------------------------------------------------------------
