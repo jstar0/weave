@@ -789,6 +789,21 @@ def _first_cell_int(result: QueryResult) -> int:
     return safe_int(result.result_rows[0][0]) if result.result_rows else 0
 
 
+def _optional_float(val: Any) -> float | None:
+    """Coerce to float, preserving None.
+
+    Unlike `safe_float` (which maps None -> 0.0), this keeps a missing/NULL
+    cost as None so the response distinguishes "unpriced" from "$0". Used for
+    cost columns that are only present when `include_costs` was requested.
+    """
+    if val is None:
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
 def _agent_aggregate_fields(row: ClickHouseRow) -> dict[str, Any]:
     """Hydrate the aggregate fields shared by agent and version rows."""
     return {
@@ -848,6 +863,11 @@ def _hydrate_group_row(
         total_reasoning_tokens=safe_int(row.get("total_reasoning_tokens")),
         total_duration_ms=safe_int(row.get("total_duration_ms")),
         error_count=safe_int(row.get("error_count")),
+        # Cost aggregates are present only when include_costs was set; absent
+        # keys stay None (default on AgentSpanGroupRow).
+        total_cost=_optional_float(row.get("total_cost")),
+        total_input_cost=_optional_float(row.get("total_input_cost")),
+        total_output_cost=_optional_float(row.get("total_output_cost")),
         agent_names=unpack_string_array(row.get("agent_names")),
         agent_versions=unpack_string_array(row.get("agent_versions")),
         provider_names=unpack_string_array(row.get("provider_names")),

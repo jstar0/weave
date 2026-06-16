@@ -69,6 +69,12 @@ AgentSpanStatsDerivedMetric = Literal[
     "total_tokens",
     "is_error",
     "is_invocation",
+    # Query-time costs (USD). Computed by joining the span's model against
+    # llm_token_prices; only resolvable when the query's span source is
+    # cost-augmented. See weave/trace_server/agents/span_costs.py.
+    "total_cost",
+    "input_cost",
+    "output_cost",
 ]
 AgentSpanValueSource = Literal[
     "field",
@@ -108,6 +114,9 @@ AGENT_SPAN_STATS_DERIVED_VALUE_TYPES: dict[
     "total_tokens": "number",
     "is_error": "boolean",
     "is_invocation": "boolean",
+    "total_cost": "number",
+    "input_cost": "number",
+    "output_cost": "number",
 }
 _ALLOWED_AGGS_BY_TYPE: dict[AgentSpanStatsValueType, set[AgentSpanStatsAggregation]] = {
     "datetime": {"min", "max", "count", "count_distinct"},
@@ -445,6 +454,14 @@ class AgentSpanSchema(BaseModel):
     reasoning_tokens: int | None = None
     cache_creation_input_tokens: int | None = None
     cache_read_input_tokens: int | None = None
+    # Query-time costs (USD), only populated when AgentSpansQueryReq.include_costs
+    # is set. None (not 0) when the span's model has no matching price, so the UI
+    # can distinguish "unpriced" from "free". See agents/span_costs.py.
+    input_cost: float | None = None
+    output_cost: float | None = None
+    cache_read_cost: float | None = None
+    cache_creation_cost: float | None = None
+    total_cost: float | None = None
     reasoning_content: str | None = None
     conversation_id: str | None = None
     conversation_name: str | None = None
@@ -628,6 +645,12 @@ class AgentSpanGroupRow(BaseModel):
     total_reasoning_tokens: int = 0
     total_duration_ms: int = 0
     error_count: int = 0
+    # Summed query-time costs (USD) across the group's spans. Only populated
+    # when AgentSpansQueryReq.include_costs is set; None when no span in the
+    # group had a matching model price. See agents/span_costs.py.
+    total_cost: float | None = None
+    total_input_cost: float | None = None
+    total_output_cost: float | None = None
     agent_names: list[str] = Field(default_factory=list)
     agent_versions: list[str] = Field(default_factory=list)
     provider_names: list[str] = Field(default_factory=list)
@@ -670,6 +693,11 @@ class AgentSpansQueryReq(BaseModel):
     # etc.) in each row. Intended for single-trace detail fetches; do not set
     # for broad list queries.
     include_details: bool = False
+    # When true, compute per-span costs (USD) by joining each span's model
+    # against llm_token_prices. Adds input_cost/output_cost/.../total_cost to
+    # ungrouped span rows, or summed total_cost/total_input_cost/
+    # total_output_cost to grouped rows. See agents/span_costs.py.
+    include_costs: bool = False
     sort_by: list[AgentSortBy] | None = None
     limit: int = Field(
         default=DEFAULT_AGENT_QUERY_LIMIT, ge=0, le=MAX_AGENT_QUERY_LIMIT

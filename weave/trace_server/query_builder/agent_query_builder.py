@@ -24,6 +24,11 @@ from weave.trace_server.agents.constants import (
     SPAN_GROUP_AGGREGATE_COLS,
     SPAN_GROUP_RESULT_COLS,
 )
+from weave.trace_server.agents.span_costs import (
+    COST_COLUMN_NAMES,
+    GROUPED_COST_ALIASES,
+    cost_augmented_source_sql,
+)
 from weave.trace_server.agents.types import (
     AGENT_CUSTOM_ATTR_SOURCE_VALUE_TYPES,
     AgentConversationChatReq,
@@ -172,6 +177,12 @@ _DERIVED_DURATION_MS: AgentSpanStatsDerivedMetric = "duration_ms"
 _DERIVED_TOTAL_TOKENS: AgentSpanStatsDerivedMetric = "total_tokens"
 _DERIVED_IS_ERROR: AgentSpanStatsDerivedMetric = "is_error"
 _DERIVED_IS_INVOCATION: AgentSpanStatsDerivedMetric = "is_invocation"
+# Cost derived metrics resolve to cost columns that exist only when the query's
+# span source is cost-augmented (see agent_stats_query_builder + span_costs).
+# Each name equals the cost column it reads.
+_DERIVED_COST_METRICS: frozenset[str] = frozenset(
+    {"total_cost", "input_cost", "output_cost"}
+)
 
 _STATUS_CODE_ERROR = "ERROR"
 
@@ -317,6 +328,11 @@ _SPANS_LIST_FIELD_NAMES = [
     "wb_run_step_end",
 ]
 SPANS_LIST_COLS: str = _projection(_SPANS_LIST_FIELD_NAMES)
+
+# Per-span cost columns, projected only when the caller sets `include_costs`.
+# These are computed by the cost-augmented spans source, not stored columns.
+SPANS_COST_COLS: str = _projection(list(COST_COLUMN_NAMES))
+_SPAN_COST_SORTABLE_COLS: frozenset[str] = frozenset(COST_COLUMN_NAMES)
 
 # Detail-only fields: heavy text/array payloads. Included only when the
 # caller sets `include_details` (the span detail panel does this; the main
@@ -641,6 +657,15 @@ def _derived_value_sql(
             valid_sql="1",
             value_type=_VALUE_TYPE_BOOLEAN,
         )
+    if metric in _DERIVED_COST_METRICS:
+        # The cost column (same name as the metric) is supplied by the
+        # cost-augmented span source. NULL means the span's model had no
+        # matching price, so guard it out of aggregates rather than scoring 0.
+        return SpanValueSQL(
+            value_sql=f"toFloat64({table_alias}.{metric})",
+            valid_sql=f"isNotNull({table_alias}.{metric})",
+            value_type=_VALUE_TYPE_NUMBER,
+        )
     raise ValueError(f"unknown derived metric: {metric!r}")
 
 
@@ -957,9 +982,12 @@ def make_spans_list_query(pb: ParamBuilder, req: AgentSpansQueryReq) -> str:
 
     if not req.group_by:
         custom_sort_exprs = _custom_attr_sort_exprs(pb, req.custom_attr_columns)
+        sortable = SPAN_SORTABLE_COLS.union(frozenset(custom_sort_exprs.keys()))
+        if req.include_costs:
+            sortable = sortable.union(_SPAN_COST_SORTABLE_COLS)
         order_by = build_order_by(
             req.sort_by,
-            SPAN_SORTABLE_COLS.union(frozenset(custom_sort_exprs.keys())),
+            sortable,
             "started_at DESC",
             column_exprs=custom_sort_exprs,
         )
@@ -967,9 +995,15 @@ def make_spans_list_query(pb: ParamBuilder, req: AgentSpansQueryReq) -> str:
             pb, req.custom_attr_columns
         )
         details_projection = f", {SPANS_DETAILS_COLS}" if req.include_details else ""
+        cost_projection = f", {SPANS_COST_COLS}" if req.include_costs else ""
+        source = (
+            cost_augmented_source_sql(pb, req.project_id)
+            if req.include_costs
+            else "spans"
+        )
         return f"""
-            SELECT {SPANS_LIST_COLS}{details_projection}{custom_attr_projection}
-            FROM spans s
+            SELECT {SPANS_LIST_COLS}{details_projection}{custom_attr_projection}{cost_projection}
+            FROM {source} s
             WHERE {span_filters.where}
             ORDER BY {order_by}
             LIMIT {limit_slot} OFFSET {offset_slot}
@@ -990,9 +1024,18 @@ def make_spans_list_query(pb: ParamBuilder, req: AgentSpansQueryReq) -> str:
         aggregate_selects = (
             f"{aggregate_selects},\n               {dynamic_aggregate_selects}"
         )
+    if req.include_costs:
+        aggregate_selects = (
+            f"{aggregate_selects},\n"
+            "               sum(s.total_cost) AS total_cost,\n"
+            "               sum(s.input_cost) AS total_input_cost,\n"
+            "               sum(s.output_cost) AS total_output_cost"
+        )
     sortable = SPAN_GROUP_AGGREGATE_COLS.union(frozenset(aliases)).union(
         measure.alias for measure in measure_sqls
     )
+    if req.include_costs:
+        sortable = sortable.union(frozenset(GROUPED_COST_ALIASES))
     default_order_by = (
         f"{measure_sqls[0].alias} DESC" if measure_sqls else "last_seen DESC"
     )
@@ -1004,11 +1047,16 @@ def make_spans_list_query(pb: ParamBuilder, req: AgentSpansQueryReq) -> str:
     ensure_group_filters_match(group_filters, req.group_by, context="spans list")
     having = group_filters_having_sql(pb, group_filters)
     having_sql = f"HAVING {having}" if having else ""
+    source = (
+        cost_augmented_source_sql(pb, req.project_id)
+        if req.include_costs
+        else "spans"
+    )
 
     return f"""
         SELECT {select_group_cols},
                {aggregate_selects}
-        FROM spans s
+        FROM {source} s
         WHERE {span_filters.where}
         GROUP BY {group_by_clause}
         {having_sql}
