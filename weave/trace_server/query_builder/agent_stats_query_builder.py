@@ -383,7 +383,9 @@ def _spans_source_filter_sql(
         started_before=end,
     )
     if req.query is not None:
-        where_conditions.append(compile_agent_query(req.query, pb))
+        where_conditions.append(
+            compile_agent_query(req.query, pb, project_id=req.project_id)
+        )
     return _SpanSourceFilterSQL(where=" AND ".join(where_conditions))
 
 

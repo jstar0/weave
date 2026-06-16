@@ -120,6 +120,86 @@ def test_spans_insert_and_query(ch_server):
 
 
 # ---------------------------------------------------------------------------
+# Test: $anyInTrace trace-scoped attribution
+# ---------------------------------------------------------------------------
+
+
+def test_any_in_trace_attributes_child_spans(ch_server):
+    """A child span with no direct agent metadata is attributed to its turn.
+
+    Models the real failure mode: identity is reported only on the
+    `invoke_agent` span, while the child llm span carries no agent_name. A bare
+    span-exact filter matches only the invoke_agent span; `$anyInTrace` matches
+    every span in the trace.
+    """
+    project_id = _make_project_id("any_in_trace")
+    now = datetime.datetime.now(tz=datetime.timezone.utc)
+    trace_id = uuid.uuid4().hex
+    invoke_span_id = uuid.uuid4().hex
+
+    spans = [
+        # invoke_agent span carries the agent identity.
+        _make_span(
+            project_id,
+            trace_id=trace_id,
+            span_id=invoke_span_id,
+            operation_name="invoke_agent",
+            agent_name="Planner",
+            started_at=now,
+        ),
+        # child llm span has NO direct agent metadata.
+        _make_span(
+            project_id,
+            trace_id=trace_id,
+            span_id=uuid.uuid4().hex,
+            parent_span_id=invoke_span_id,
+            operation_name="chat",
+            agent_name="",
+            started_at=now + datetime.timedelta(seconds=1),
+        ),
+        # unrelated trace / agent — must never be pulled in.
+        _make_span(
+            project_id,
+            trace_id=uuid.uuid4().hex,
+            agent_name="OtherAgent",
+            started_at=now + datetime.timedelta(seconds=2),
+        ),
+    ]
+    _insert_spans(ch_server.ch_client, spans)
+
+    # Span-exact filter matches only the invoke_agent span.
+    exact = ch_server.agent_spans_query(
+        AgentSpansQueryReq(
+            project_id=project_id,
+            query=Query.model_validate(
+                {"$expr": {"$eq": [{"$getField": "agent.name"}, {"$literal": "Planner"}]}}
+            ),
+        )
+    )
+    assert exact.total_count == 1
+    assert {s.span_id for s in exact.spans} == {invoke_span_id}
+
+    # Trace-scoped filter matches both spans in the Planner turn, and nothing
+    # from the unrelated trace.
+    in_trace = ch_server.agent_spans_query(
+        AgentSpansQueryReq(
+            project_id=project_id,
+            query=Query.model_validate(
+                {
+                    "$expr": {
+                        "$anyInTrace": {
+                            "$eq": [{"$getField": "agent.name"}, {"$literal": "Planner"}]
+                        }
+                    }
+                }
+            ),
+        )
+    )
+    assert in_trace.total_count == 2
+    assert {s.trace_id for s in in_trace.spans} == {trace_id}
+
+
+# ---------------------------------------------------------------------------
 # Test: group by trace_id (replaces old traces_query)
 # ---------------------------------------------------------------------------
 

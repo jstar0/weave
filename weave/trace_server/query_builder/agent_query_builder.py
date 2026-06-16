@@ -835,7 +835,11 @@ def _spans_filter_sql(
         # (used by agent_query_compiler) and the compiler itself.
         from weave.trace_server.query_builder import agent_query_compiler
 
-        where_conditions.append(agent_query_compiler.compile_agent_query(req.query, pb))
+        where_conditions.append(
+            agent_query_compiler.compile_agent_query(
+                req.query, pb, project_id=req.project_id
+            )
+        )
     return _FilterSQL(where=" AND ".join(where_conditions))
 
 

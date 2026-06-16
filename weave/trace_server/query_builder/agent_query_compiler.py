@@ -101,14 +101,20 @@ def compile_agent_query(
     pb: ParamBuilder,
     *,
     table_alias: str = "s",
+    project_id: str | None = None,
 ) -> str:
     """Compile a `Query` into a WHERE condition.
 
     Callers AND the returned condition with their other filter clauses.
     The condition may contain internal `AND` / `OR` / `NOT`.
+
+    `project_id` is required only when the query uses the `$anyInTrace`
+    trace-scoped operator — it scopes the trace semi-join subquery to the
+    same project so ClickHouse can prune to the project's partitions. Plain
+    span-exact queries don't need it.
     """
     _validate_sql_identifier("table_alias", table_alias)
-    return _compile_operation(query.expr_, pb, table_alias)
+    return _compile_operation(query.expr_, pb, table_alias, project_id=project_id)
 
 
 # ---------------------------------------------------------------------------
@@ -120,32 +126,44 @@ def _compile_operation(
     op: tsi_query.Operation,
     pb: ParamBuilder,
     alias: str,
+    *,
+    project_id: str | None = None,
+    in_trace_subquery: bool = False,
 ) -> str:
+    # `project_id` / `in_trace_subquery` are threaded through every recursive
+    # call so a nested `$anyInTrace` (which needs the project to scope its
+    # subquery, and which is rejected when already inside one) is handled no
+    # matter how deeply it is nested in the expression tree.
+    ctx = {"project_id": project_id, "in_trace_subquery": in_trace_subquery}
+
     if isinstance(op, tsi_query.AndOperation):
         if not op.and_:
             raise ValueError("Empty $and")
         if len(op.and_) == 1:
-            return _compile_operand(op.and_[0], pb, alias)
-        parts = [_compile_operand(p, pb, alias) for p in op.and_]
+            return _compile_operand(op.and_[0], pb, alias, **ctx)
+        parts = [_compile_operand(p, pb, alias, **ctx) for p in op.and_]
         return "(" + " AND ".join(parts) + ")"
 
     if isinstance(op, tsi_query.OrOperation):
         if not op.or_:
             raise ValueError("Empty $or")
         if len(op.or_) == 1:
-            return _compile_operand(op.or_[0], pb, alias)
-        parts = [_compile_operand(p, pb, alias) for p in op.or_]
+            return _compile_operand(op.or_[0], pb, alias, **ctx)
+        parts = [_compile_operand(p, pb, alias, **ctx) for p in op.or_]
         return "(" + " OR ".join(parts) + ")"
 
     if isinstance(op, tsi_query.NotOperation):
         if not op.not_:
             raise ValueError("Empty $not")
-        inner = _compile_operand(op.not_[0], pb, alias)
+        inner = _compile_operand(op.not_[0], pb, alias, **ctx)
         return f"(NOT ({inner}))"
+
+    if isinstance(op, tsi_query.AnyInTraceOperation):
+        return _compile_any_in_trace(op, pb, alias, **ctx)
 
     if isinstance(op, tsi_query.EqOperation):
         lhs, rhs = op.eq_
-        lhs_sql, rhs_sql = _compile_comparison_operands(lhs, rhs, pb, alias)
+        lhs_sql, rhs_sql = _compile_comparison_operands(lhs, rhs, pb, alias, **ctx)
         # $eq against a null literal -> IS NULL semantics
         if isinstance(rhs, tsi_query.LiteralOperation) and rhs.literal_ is None:
             return f"({lhs_sql} IS NULL)"
@@ -154,34 +172,72 @@ def _compile_operation(
         return f"({lhs_sql} = {rhs_sql})"
 
     if isinstance(op, tsi_query.GtOperation):
-        return _compile_non_null_comparison("$gt", op.gt_, ">", pb, alias)
+        return _compile_non_null_comparison("$gt", op.gt_, ">", pb, alias, **ctx)
 
     if isinstance(op, tsi_query.LtOperation):
-        return _compile_non_null_comparison("$lt", op.lt_, "<", pb, alias)
+        return _compile_non_null_comparison("$lt", op.lt_, "<", pb, alias, **ctx)
 
     if isinstance(op, tsi_query.GteOperation):
-        return _compile_non_null_comparison("$gte", op.gte_, ">=", pb, alias)
+        return _compile_non_null_comparison("$gte", op.gte_, ">=", pb, alias, **ctx)
 
     if isinstance(op, tsi_query.LteOperation):
-        return _compile_non_null_comparison("$lte", op.lte_, "<=", pb, alias)
+        return _compile_non_null_comparison("$lte", op.lte_, "<=", pb, alias, **ctx)
 
     if isinstance(op, tsi_query.InOperation):
         field_operand, list_operand = op.in_
         if not list_operand:
             raise ValueError("Empty $in RHS list")
         hint = _common_literal_type("$in", list_operand)
-        lhs_sql = _compile_operand(field_operand, pb, alias, sibling_hint=hint)
-        rhs_parts = [_compile_operand(item, pb, alias) for item in list_operand]
+        lhs_sql = _compile_operand(field_operand, pb, alias, sibling_hint=hint, **ctx)
+        rhs_parts = [_compile_operand(item, pb, alias, **ctx) for item in list_operand]
         return f"({lhs_sql} IN ({', '.join(rhs_parts)}))"
 
     if isinstance(op, tsi_query.ContainsOperation):
         # $contains always compares strings — force sibling hint to str.
-        lhs_sql = _compile_operand(op.contains_.input, pb, alias, sibling_hint=str)
-        rhs_sql = _compile_operand(op.contains_.substr, pb, alias)
+        lhs_sql = _compile_operand(
+            op.contains_.input, pb, alias, sibling_hint=str, **ctx
+        )
+        rhs_sql = _compile_operand(op.contains_.substr, pb, alias, **ctx)
         fn = "positionCaseInsensitive" if op.contains_.case_insensitive else "position"
         return f"{fn}({lhs_sql}, {rhs_sql}) > 0"
 
     raise TypeError(f"Unknown operation type: {type(op).__name__}")
+
+
+def _compile_any_in_trace(
+    op: tsi_query.AnyInTraceOperation,
+    pb: ParamBuilder,
+    alias: str,
+    *,
+    project_id: str | None,
+    in_trace_subquery: bool,
+) -> str:
+    """Compile `$anyInTrace` into a trace-scoped semi-join.
+
+    True for a span when any span in the same trace satisfies the inner
+    operation. The inner operation compiles with ordinary span-exact semantics
+    against a fresh `spans` alias; the subquery is scoped to the same project
+    so ClickHouse can prune to the project's partitions rather than scanning
+    every project's spans.
+    """
+    if in_trace_subquery:
+        raise InvalidAgentFilterFieldError("$anyInTrace cannot be nested")
+    if project_id is None:
+        raise InvalidAgentFilterFieldError(
+            "$anyInTrace requires a project_id to scope the trace subquery; "
+            "pass project_id to compile_agent_query."
+        )
+    sub_alias = f"{alias}__t"
+    _validate_sql_identifier("trace subquery alias", sub_alias)
+    inner_sql = _compile_operation(
+        op.any_in_trace_, pb, sub_alias, project_id=project_id, in_trace_subquery=True
+    )
+    pid_slot = pb.add(project_id, param_type="String")
+    return (
+        f"{alias}.trace_id IN ("
+        f"SELECT {sub_alias}.trace_id FROM spans {sub_alias} "
+        f"WHERE {sub_alias}.project_id = {pid_slot} AND ({inner_sql}))"
+    )
 
 
 def _compile_operand(
@@ -190,7 +246,11 @@ def _compile_operand(
     alias: str,
     *,
     sibling_hint: type | None = None,
+    project_id: str | None = None,
+    in_trace_subquery: bool = False,
 ) -> str:
+    ctx = {"project_id": project_id, "in_trace_subquery": in_trace_subquery}
+
     if isinstance(operand, tsi_query.LiteralOperation):
         value = operand.literal_
         if value is None:
@@ -209,7 +269,7 @@ def _compile_operand(
         # `to: "double"` means custom_attrs_float; otherwise String.
         cast_hint = _CAST_TO_TYPE.get(operand.convert_.to, str)
         inner_sql = _compile_operand(
-            operand.convert_.input, pb, alias, sibling_hint=cast_hint
+            operand.convert_.input, pb, alias, sibling_hint=cast_hint, **ctx
         )
         return clickhouse_cast(inner_sql, operand.convert_.to)
 
@@ -219,6 +279,7 @@ def _compile_operand(
             tsi_query.AndOperation,
             tsi_query.OrOperation,
             tsi_query.NotOperation,
+            tsi_query.AnyInTraceOperation,
             tsi_query.EqOperation,
             tsi_query.GtOperation,
             tsi_query.LtOperation,
@@ -228,7 +289,7 @@ def _compile_operand(
             tsi_query.ContainsOperation,
         ),
     ):
-        return _compile_operation(operand, pb, alias)
+        return _compile_operation(operand, pb, alias, **ctx)
 
     raise TypeError(f"Unknown operand type: {type(operand).__name__}")
 
@@ -320,16 +381,20 @@ def _compile_comparison_operands(
     rhs: tsi_query.Operand,
     pb: ParamBuilder,
     alias: str,
+    *,
+    project_id: str | None = None,
+    in_trace_subquery: bool = False,
 ) -> tuple[str, str]:
     """Compile (lhs, rhs) with custom-attr sibling-type dispatch.
 
     Peeks at the operands so a `GetFieldOperator` on one side is resolved
     using the other side's literal type as the custom attribute map hint.
     """
+    ctx = {"project_id": project_id, "in_trace_subquery": in_trace_subquery}
     lhs_hint = _literal_python_type(rhs)
     rhs_hint = _literal_python_type(lhs)
-    lhs_sql = _compile_operand(lhs, pb, alias, sibling_hint=lhs_hint)
-    rhs_sql = _compile_operand(rhs, pb, alias, sibling_hint=rhs_hint)
+    lhs_sql = _compile_operand(lhs, pb, alias, sibling_hint=lhs_hint, **ctx)
+    rhs_sql = _compile_operand(rhs, pb, alias, sibling_hint=rhs_hint, **ctx)
     return lhs_sql, rhs_sql
 
 
@@ -339,11 +404,16 @@ def _compile_non_null_comparison(
     operator: str,
     pb: ParamBuilder,
     alias: str,
+    *,
+    project_id: str | None = None,
+    in_trace_subquery: bool = False,
 ) -> str:
     lhs, rhs = operands
     if _is_null_literal(lhs) or _is_null_literal(rhs):
         raise ValueError(f"Null values are not allowed for {op_name} comparisons")
-    lhs_sql, rhs_sql = _compile_comparison_operands(lhs, rhs, pb, alias)
+    lhs_sql, rhs_sql = _compile_comparison_operands(
+        lhs, rhs, pb, alias, project_id=project_id, in_trace_subquery=in_trace_subquery
+    )
     return f"({lhs_sql} {operator} {rhs_sql})"
 
 

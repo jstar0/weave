@@ -335,6 +335,34 @@ class ContainsSpec(BaseModel):
     case_insensitive: bool | None = False
 
 
+# Not part of MongoDB. Weave-specific addition — the relational analog of
+# `$elemMatch`, grouping over `trace_id` instead of an array.
+class AnyInTraceOperation(BaseModel):
+    """Trace-scoped existential. True for a span when ANY span in its trace
+    satisfies the inner operation.
+
+    The inner operation is evaluated with ordinary span-exact semantics, so
+    `{$anyInTrace: {$eq: [{$getField: "agent_name"}, {$literal: "X"}]}}`
+    selects every span whose *turn* (trace) involved agent X, whereas the bare
+    `$eq` selects only the spans that directly reported agent X themselves.
+    This is how agent / conversation identity reported on a single
+    `invoke_agent` span is attributed to the rest of the spans in the turn.
+
+    Example:
+        ```
+        {
+            "$anyInTrace": {
+                "$eq": [{"$getField": "agent_name"}, {"$literal": "Planner"}]
+            }
+        }
+        ```
+    """
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    any_in_trace_: "Operation" = Field(alias="$anyInTrace")
+
+
 # Convenience type for all Operands and Operations
 Operation = (
     AndOperation
@@ -347,6 +375,7 @@ Operation = (
     | LteOperation
     | InOperation
     | ContainsOperation
+    | AnyInTraceOperation
 )
 Operand = LiteralOperation | GetFieldOperator | ConvertOperation | Operation
 
@@ -363,6 +392,7 @@ GteOperation.model_rebuild()
 LteOperation.model_rebuild()
 InOperation.model_rebuild()
 ContainsOperation.model_rebuild()
+AnyInTraceOperation.model_rebuild()
 
 
 def infer_literal_filter_cast(operand: Operand) -> CastTo | None:

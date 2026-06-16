@@ -275,3 +275,87 @@ class TestOperatorShapes:
         )
         assert "toInt64OrNull(if(mapContains(s.custom_attrs_int" in sql
         assert params["genai_0"] == "retries"
+
+
+# ---------------------------------------------------------------------------
+# $anyInTrace (trace-scoped semi-join)
+# ---------------------------------------------------------------------------
+
+
+def _compile_with_project(expr: dict, project_id: str = "proj") -> tuple[str, dict]:
+    pb = ParamBuilder("genai")
+    condition = compile_agent_query(
+        Query.model_validate({"$expr": expr}), pb, project_id=project_id
+    )
+    return condition, pb.get_params()
+
+
+class TestAnyInTrace:
+    def test_compiles_to_trace_scoped_semijoin(self) -> None:
+        sql, params = _compile_with_project(
+            {"$anyInTrace": {"$eq": [{"$getField": "agent_name"}, {"$literal": "X"}]}}
+        )
+        # Outer span row is matched by trace membership, not by its own column.
+        assert sql == (
+            "s.trace_id IN (SELECT s__t.trace_id FROM spans s__t "
+            "WHERE s__t.project_id = {genai_1:String} "
+            "AND ((s__t.agent_name = {genai_0:String})))"
+        )
+        # Inner literal first, then the injected project scope.
+        assert params == {"genai_0": "X", "genai_1": "proj"}
+
+    def test_inner_resolves_against_subquery_alias(self) -> None:
+        # The inner operation reuses the normal compiler, so field resolution,
+        # custom attrs, $and etc. all work — just bound to the fresh alias.
+        sql, _ = _compile_with_project(
+            {
+                "$anyInTrace": {
+                    "$and": [
+                        {"$eq": [{"$getField": "agent.name"}, {"$literal": "X"}]},
+                        {"$eq": [{"$getField": "operation_name"}, {"$literal": "chat"}]},
+                    ]
+                }
+            }
+        )
+        assert "s__t.agent_name" in sql
+        assert "s__t.operation_name" in sql
+        assert "s.agent_name" not in sql
+
+    def test_not_wraps_any_in_trace_for_not_involving(self) -> None:
+        sql, _ = _compile_with_project(
+            {
+                "$not": [
+                    {
+                        "$anyInTrace": {
+                            "$eq": [{"$getField": "agent_name"}, {"$literal": "X"}]
+                        }
+                    }
+                ]
+            }
+        )
+        assert sql.startswith("(NOT (")
+        assert "s.trace_id IN (" in sql
+
+    def test_requires_project_id(self) -> None:
+        # Without project_id the subquery cannot be scoped; reject rather than
+        # silently scanning every project.
+        with pytest.raises(InvalidAgentFilterFieldError, match="requires a project_id"):
+            _compile(
+                {
+                    "$anyInTrace": {
+                        "$eq": [{"$getField": "agent_name"}, {"$literal": "X"}]
+                    }
+                }
+            )
+
+    def test_rejects_nesting(self) -> None:
+        with pytest.raises(InvalidAgentFilterFieldError, match="cannot be nested"):
+            _compile_with_project(
+                {
+                    "$anyInTrace": {
+                        "$anyInTrace": {
+                            "$eq": [{"$getField": "agent_name"}, {"$literal": "X"}]
+                        }
+                    }
+                }
+            )
