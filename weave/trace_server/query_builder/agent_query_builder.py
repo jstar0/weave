@@ -837,7 +837,11 @@ def _spans_filter_sql(
 
         where_conditions.append(
             agent_query_compiler.compile_agent_query(
-                req.query, pb, project_id=req.project_id
+                req.query,
+                pb,
+                project_id=req.project_id,
+                started_after=req.started_after,
+                started_before=req.started_before,
             )
         )
     return _FilterSQL(where=" AND ".join(where_conditions))

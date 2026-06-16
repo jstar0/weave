@@ -6,12 +6,15 @@ against ClickHouse is exercised separately in
 ``tests/trace_server/test_genai_agent_queries.py``.
 """
 
+import datetime
+
 import pytest
 
 from weave.trace_server.interface import query as tsi_query
 from weave.trace_server.interface.query import Query
 from weave.trace_server.orm import ParamBuilder
 from weave.trace_server.query_builder.agent_query_compiler import (
+    _ANY_IN_TRACE_WINDOW_SLACK,
     InvalidAgentFilterFieldError,
     compile_agent_query,
 )
@@ -347,6 +350,41 @@ class TestAnyInTrace:
                     }
                 }
             )
+
+    def test_time_window_bounds_subquery(self) -> None:
+        # When the outer query is time-bounded, the subquery is bounded to a
+        # slack-widened copy of the same window so it stays partition-pruned.
+        after = datetime.datetime(2026, 1, 10, tzinfo=datetime.timezone.utc)
+        before = datetime.datetime(2026, 1, 11, tzinfo=datetime.timezone.utc)
+        pb = ParamBuilder("genai")
+        sql = compile_agent_query(
+            Query.model_validate(
+                {
+                    "$expr": {
+                        "$anyInTrace": {
+                            "$eq": [{"$getField": "agent_name"}, {"$literal": "X"}]
+                        }
+                    }
+                }
+            ),
+            pb,
+            project_id="proj",
+            started_after=after,
+            started_before=before,
+        )
+        params = pb.get_params()
+        assert "s__t.started_at >= " in sql
+        assert "s__t.started_at < " in sql
+        # Bounds are widened by the slack on each side.
+        assert after - _ANY_IN_TRACE_WINDOW_SLACK in params.values()
+        assert before + _ANY_IN_TRACE_WINDOW_SLACK in params.values()
+
+    def test_no_time_window_leaves_subquery_unbounded(self) -> None:
+        # Without a window the subquery carries only the project scope.
+        sql, _ = _compile_with_project(
+            {"$anyInTrace": {"$eq": [{"$getField": "agent_name"}, {"$literal": "X"}]}}
+        )
+        assert "started_at" not in sql
 
     def test_rejects_nesting(self) -> None:
         with pytest.raises(InvalidAgentFilterFieldError, match="cannot be nested"):

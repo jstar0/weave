@@ -198,6 +198,27 @@ def test_any_in_trace_attributes_child_spans(ch_server):
     assert in_trace.total_count == 2
     assert {s.trace_id for s in in_trace.spans} == {trace_id}
 
+    # Time-bounded query: the subquery is scoped to a slack-widened copy of the
+    # window, and still attributes the child span whose trace involved Planner.
+    in_trace_windowed = ch_server.agent_spans_query(
+        AgentSpansQueryReq(
+            project_id=project_id,
+            started_after=now - datetime.timedelta(minutes=1),
+            started_before=now + datetime.timedelta(minutes=1),
+            query=Query.model_validate(
+                {
+                    "$expr": {
+                        "$anyInTrace": {
+                            "$eq": [{"$getField": "agent.name"}, {"$literal": "Planner"}]
+                        }
+                    }
+                }
+            ),
+        )
+    )
+    assert in_trace_windowed.total_count == 2
+    assert {s.trace_id for s in in_trace_windowed.spans} == {trace_id}
+
 
 # ---------------------------------------------------------------------------
 # Test: group by trace_id (replaces old traces_query)

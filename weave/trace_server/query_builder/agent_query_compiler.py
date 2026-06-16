@@ -25,7 +25,9 @@ Field-name resolution understands three sources, checked in order:
 
 from __future__ import annotations
 
+import datetime
 import re
+from dataclasses import dataclass
 
 from weave.trace_server.agents.semconv import FILTERABLE_KEY_TO_COLUMN
 from weave.trace_server.interface import query as tsi_query
@@ -91,6 +93,31 @@ class InvalidAgentFilterFieldError(ValueError):
     """Raised when a query DSL field can't be resolved to a column or attr."""
 
 
+# All spans of a trace fall within one turn, so a span matching the inner
+# `$anyInTrace` predicate is at most one trace-duration away (on either side)
+# from any other span in the same trace. We widen the outer query's time window
+# by this slack when scoping the trace subquery: an edge span still finds its
+# identity-bearing span (which may have started just outside the window), while
+# ClickHouse can still prune the subquery by the (project_id, started_at)
+# primary key instead of scanning the project's whole history. Tune up if real
+# traces routinely run longer than this.
+_ANY_IN_TRACE_WINDOW_SLACK = datetime.timedelta(hours=1)
+
+
+@dataclass(frozen=True)
+class _TraceScope:
+    """Scope for compiling an `$anyInTrace` trace subquery.
+
+    Threaded (constant) through compilation so an `$anyInTrace` appearing
+    anywhere in the expression tree can scope its semi-join to the same project
+    and (slack-widened) time window as the outer query.
+    """
+
+    project_id: str
+    started_after: datetime.datetime | None = None
+    started_before: datetime.datetime | None = None
+
+
 # ---------------------------------------------------------------------------
 # Public entry point
 # ---------------------------------------------------------------------------
@@ -102,6 +129,8 @@ def compile_agent_query(
     *,
     table_alias: str = "s",
     project_id: str | None = None,
+    started_after: datetime.datetime | None = None,
+    started_before: datetime.datetime | None = None,
 ) -> str:
     """Compile a `Query` into a WHERE condition.
 
@@ -112,9 +141,19 @@ def compile_agent_query(
     trace-scoped operator — it scopes the trace semi-join subquery to the
     same project so ClickHouse can prune to the project's partitions. Plain
     span-exact queries don't need it.
+
+    `started_after` / `started_before` are the outer query's time window. When
+    given, the `$anyInTrace` subquery is bounded to that window (widened by
+    ``_ANY_IN_TRACE_WINDOW_SLACK``) so it stays time-pruned instead of scanning
+    the project's whole history. Omit them to leave the subquery all-time.
     """
     _validate_sql_identifier("table_alias", table_alias)
-    return _compile_operation(query.expr_, pb, table_alias, project_id=project_id)
+    scope = (
+        _TraceScope(project_id, started_after, started_before)
+        if project_id is not None
+        else None
+    )
+    return _compile_operation(query.expr_, pb, table_alias, scope=scope)
 
 
 # ---------------------------------------------------------------------------
@@ -127,14 +166,14 @@ def _compile_operation(
     pb: ParamBuilder,
     alias: str,
     *,
-    project_id: str | None = None,
+    scope: _TraceScope | None = None,
     in_trace_subquery: bool = False,
 ) -> str:
-    # `project_id` / `in_trace_subquery` are threaded through every recursive
-    # call so a nested `$anyInTrace` (which needs the project to scope its
-    # subquery, and which is rejected when already inside one) is handled no
-    # matter how deeply it is nested in the expression tree.
-    ctx = {"project_id": project_id, "in_trace_subquery": in_trace_subquery}
+    # `scope` / `in_trace_subquery` are threaded through every recursive call so
+    # a nested `$anyInTrace` (which needs the scope to bound its subquery, and
+    # which is rejected when already inside one) is handled no matter how deeply
+    # it is nested in the expression tree.
+    ctx = {"scope": scope, "in_trace_subquery": in_trace_subquery}
 
     if isinstance(op, tsi_query.AndOperation):
         if not op.and_:
@@ -209,7 +248,7 @@ def _compile_any_in_trace(
     pb: ParamBuilder,
     alias: str,
     *,
-    project_id: str | None,
+    scope: _TraceScope | None,
     in_trace_subquery: bool,
 ) -> str:
     """Compile `$anyInTrace` into a trace-scoped semi-join.
@@ -217,12 +256,13 @@ def _compile_any_in_trace(
     True for a span when any span in the same trace satisfies the inner
     operation. The inner operation compiles with ordinary span-exact semantics
     against a fresh `spans` alias; the subquery is scoped to the same project
-    so ClickHouse can prune to the project's partitions rather than scanning
-    every project's spans.
+    (and, when the outer query is time-bounded, to a slack-widened copy of that
+    window) so ClickHouse prunes by the (project_id, started_at) primary key
+    rather than scanning the project's whole history.
     """
     if in_trace_subquery:
         raise InvalidAgentFilterFieldError("$anyInTrace cannot be nested")
-    if project_id is None:
+    if scope is None:
         raise InvalidAgentFilterFieldError(
             "$anyInTrace requires a project_id to scope the trace subquery; "
             "pass project_id to compile_agent_query."
@@ -230,13 +270,32 @@ def _compile_any_in_trace(
     sub_alias = f"{alias}__t"
     _validate_sql_identifier("trace subquery alias", sub_alias)
     inner_sql = _compile_operation(
-        op.any_in_trace_, pb, sub_alias, project_id=project_id, in_trace_subquery=True
+        op.any_in_trace_, pb, sub_alias, scope=scope, in_trace_subquery=True
     )
-    pid_slot = pb.add(project_id, param_type="String")
+
+    pid_slot = pb.add(scope.project_id, param_type="String")
+    where_parts = [f"{sub_alias}.project_id = {pid_slot}"]
+    # Widen the outer window by one max-trace-duration on each side: the matching
+    # inner span lives in the same trace as the outer span, so it cannot be more
+    # than a trace-duration away from the window.
+    if scope.started_after is not None:
+        after_slot = pb.add(
+            scope.started_after - _ANY_IN_TRACE_WINDOW_SLACK,
+            param_type="DateTime64(6)",
+        )
+        where_parts.append(f"{sub_alias}.started_at >= {after_slot}")
+    if scope.started_before is not None:
+        before_slot = pb.add(
+            scope.started_before + _ANY_IN_TRACE_WINDOW_SLACK,
+            param_type="DateTime64(6)",
+        )
+        where_parts.append(f"{sub_alias}.started_at < {before_slot}")
+    where_parts.append(f"({inner_sql})")
+
     return (
         f"{alias}.trace_id IN ("
         f"SELECT {sub_alias}.trace_id FROM spans {sub_alias} "
-        f"WHERE {sub_alias}.project_id = {pid_slot} AND ({inner_sql}))"
+        f"WHERE {' AND '.join(where_parts)})"
     )
 
 
@@ -246,10 +305,10 @@ def _compile_operand(
     alias: str,
     *,
     sibling_hint: type | None = None,
-    project_id: str | None = None,
+    scope: _TraceScope | None = None,
     in_trace_subquery: bool = False,
 ) -> str:
-    ctx = {"project_id": project_id, "in_trace_subquery": in_trace_subquery}
+    ctx = {"scope": scope, "in_trace_subquery": in_trace_subquery}
 
     if isinstance(operand, tsi_query.LiteralOperation):
         value = operand.literal_
@@ -382,7 +441,7 @@ def _compile_comparison_operands(
     pb: ParamBuilder,
     alias: str,
     *,
-    project_id: str | None = None,
+    scope: _TraceScope | None = None,
     in_trace_subquery: bool = False,
 ) -> tuple[str, str]:
     """Compile (lhs, rhs) with custom-attr sibling-type dispatch.
@@ -390,7 +449,7 @@ def _compile_comparison_operands(
     Peeks at the operands so a `GetFieldOperator` on one side is resolved
     using the other side's literal type as the custom attribute map hint.
     """
-    ctx = {"project_id": project_id, "in_trace_subquery": in_trace_subquery}
+    ctx = {"scope": scope, "in_trace_subquery": in_trace_subquery}
     lhs_hint = _literal_python_type(rhs)
     rhs_hint = _literal_python_type(lhs)
     lhs_sql = _compile_operand(lhs, pb, alias, sibling_hint=lhs_hint, **ctx)
@@ -405,14 +464,14 @@ def _compile_non_null_comparison(
     pb: ParamBuilder,
     alias: str,
     *,
-    project_id: str | None = None,
+    scope: _TraceScope | None = None,
     in_trace_subquery: bool = False,
 ) -> str:
     lhs, rhs = operands
     if _is_null_literal(lhs) or _is_null_literal(rhs):
         raise ValueError(f"Null values are not allowed for {op_name} comparisons")
     lhs_sql, rhs_sql = _compile_comparison_operands(
-        lhs, rhs, pb, alias, project_id=project_id, in_trace_subquery=in_trace_subquery
+        lhs, rhs, pb, alias, scope=scope, in_trace_subquery=in_trace_subquery
     )
     return f"({lhs_sql} {operator} {rhs_sql})"
 
