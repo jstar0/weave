@@ -645,15 +645,13 @@ class AgentConversationEvent(BaseModel):
 class AgentConversationEventFeedback(BaseModel):
     """A feedback marker for a conversation's events sequence.
 
-    Positioned client-side by matching `span_id` (step-level) or `trace_id`
-    (turn-level) against the events. The backend returns only normalized facts —
-    the `feedback_type` and any emoji `reactions` (detoned `:shortcode:` aliases,
-    e.g. `:thumbs_up:`); the client decides how to render them (color, label,
-    positivity).
+    Positioned client-side by matching `trace_id` (turn) against the events. The
+    backend returns only normalized facts — the `feedback_type` and any emoji
+    `reactions` (detoned `:shortcode:` aliases, e.g. `:thumbs_up:`); the client
+    decides how to render them (color, label, positivity).
     """
 
     trace_id: str = ""
-    span_id: str = ""
     feedback_type: str = ""
     # Detoned emoji aliases attached to this feedback (a reaction emoji, or the
     # thumbs in an agent user feedback's scorer_tags). Empty for note/score.

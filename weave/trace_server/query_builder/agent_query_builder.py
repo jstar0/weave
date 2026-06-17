@@ -1066,11 +1066,10 @@ def make_conversation_previews_query(
 def _event_kind_sql(op_col: str) -> str:
     """SQL expr mapping a span's `operation_name` to a ConversationEventKind.
 
-    A span-level approximation of the message-level chat taxonomy: agent
-    invocations and tool executions are classified directly; every other span
-    (LLM / content) is treated as assistant output. The leading per-turn
-    `user` event is synthesized client-side from trace boundaries, since
-    detecting the user prompt requires reading message bodies.
+    A span-level approximation of the chat taxonomy: agent invocations classify
+    as `agent`, tool executions as `tool`, and every other span (LLM / content)
+    as `assistant`. So this expr only ever emits those three of the
+    ConversationEventKind values.
     """
     return (
         "multiIf("
