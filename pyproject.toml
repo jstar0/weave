@@ -58,6 +58,11 @@ dependencies = [
   # (gen_ai.tool.call.arguments, cache token names,
   # gen_ai.usage.reasoning.output_tokens) added in 0.63b0.
   "opentelemetry-semantic-conventions>=0.63b0",
+  # Generated Weave Trace API client; backs the remote trace server bindings.
+  # INTERIM: sourced from test PyPI via the [tool.uv] index config below until
+  # the SDK is published to real PyPI. Repoint (drop the testpypi index/source)
+  # before any weave release.
+  "weave_server_sdk==0.0.2",
 ]
 
 [project.optional-dependencies]
@@ -535,6 +540,19 @@ conflicts = [
     { extra = "gepa" },
   ],
 ]
+
+# INTERIM test-PyPI source for weave_server_sdk. `explicit = true` means this
+# index is consulted ONLY for packages that opt in via [tool.uv.sources] below,
+# so every other (transitive) dependency still resolves from the default PyPI —
+# this avoids dependency-confusion. Remove this index + the source mapping once
+# weave_server_sdk is published to real PyPI.
+[[tool.uv.index]]
+name = "testpypi"
+url = "https://test.pypi.org/simple/"
+explicit = true
+
+[tool.uv.sources]
+weave_server_sdk = { index = "testpypi" }
 
 # uv workspace members. Each listed path is a sibling Python package that uv
 # manages alongside the root `weave` project. Members can depend on each
