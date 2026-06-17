@@ -351,11 +351,11 @@ def _create_feedback(
     )
 
 
-def test_group_by_conversation_id_events_off_by_default(ch_server):
-    """Without include_events, conversation rows carry no events sequence —
+def test_group_by_conversation_id_spans_off_by_default(ch_server):
+    """Without include_spans, conversation rows carry no spans sequence —
     the second query is only paid for when the flag is set.
     """
-    project_id = _make_project_id("conv-events-off")
+    project_id = _make_project_id("conv-spans-off")
     now = datetime.datetime.now(tz=datetime.timezone.utc)
     conv = f"conv-{uuid.uuid4().hex[:8]}"
     _insert_spans(
@@ -378,16 +378,16 @@ def test_group_by_conversation_id_events_off_by_default(ch_server):
         )
     )
     row = {g.group_keys["conversation_id"]: g for g in res.groups}[conv]
-    assert row.events == []
-    assert row.events_feedback == []
+    assert row.spans == []
+    assert row.spans_feedback == []
 
 
-def test_group_by_conversation_id_events_and_feedback(ch_server):
-    """include_events attaches an ordered per-span events sequence (kinds
+def test_group_by_conversation_id_spans_and_feedback(ch_server):
+    """include_spans attaches an ordered per-span spans sequence (kinds
     from operation_name, ERROR surfaced via status) plus turn-anchored feedback
     markers carrying the feedback_type and any detoned emoji reactions.
     """
-    project_id = _make_project_id("conv-events")
+    project_id = _make_project_id("conv-spans")
     now = datetime.datetime.now(tz=datetime.timezone.utc)
     conv = f"conv-{uuid.uuid4().hex[:8]}"
     trace_a = uuid.uuid4().hex
@@ -450,13 +450,13 @@ def test_group_by_conversation_id_events_and_feedback(ch_server):
         AgentSpansQueryReq(
             project_id=project_id,
             group_by=[AgentGroupByRef(source="column", key="conversation_id")],
-            include_events=True,
+            include_spans=True,
         )
     )
     row = {g.group_keys["conversation_id"]: g for g in res.groups}[conv]
 
     # Ordered by started_at: agent, tool, tool(ERROR), assistant.
-    assert [(e.kind, e.status) for e in row.events] == [
+    assert [(e.kind, e.status) for e in row.spans] == [
         ("agent", "OK"),
         ("tool", "OK"),
         ("tool", "ERROR"),
@@ -464,14 +464,14 @@ def test_group_by_conversation_id_events_and_feedback(ch_server):
     ]
     # Events carry their turn (trace_id) for client-side marker positioning;
     # tool span id round-trips.
-    assert row.events[0].trace_id == trace_a
-    assert row.events[-1].trace_id == trace_b
-    assert any(e.span_id == tool_span for e in row.events)
+    assert row.spans[0].trace_id == trace_a
+    assert row.spans[-1].trace_id == trace_b
+    assert any(e.span_id == tool_span for e in row.spans)
 
     # Turn-anchored feedback markers carry normalized facts: the feedback_type
     # and any detoned emoji reactions (empty for a note). The client maps these
     # to colors/labels.
-    by_trace = {f.trace_id: f for f in row.events_feedback}
+    by_trace = {f.trace_id: f for f in row.spans_feedback}
     assert by_trace[trace_a].feedback_type == REACTION_FEEDBACK_TYPE
     assert by_trace[trace_a].reactions == [":thumbs_up:"]
     assert by_trace[trace_b].feedback_type == NOTE_FEEDBACK_TYPE

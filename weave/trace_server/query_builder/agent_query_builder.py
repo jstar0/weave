@@ -19,7 +19,7 @@ from typing import Any, NamedTuple, TypeAlias, TypeVar
 
 from weave.trace_server.agents import semconv
 from weave.trace_server.agents.constants import (
-    MAX_CONVERSATION_EVENTS,
+    MAX_CONVERSATION_SPANS,
     OP_EXECUTE_TOOL,
     OP_INVOKE_AGENT,
     SEARCH_CONTENT_PREVIEW_CHARS,
@@ -1063,7 +1063,7 @@ def make_conversation_previews_query(
     """
 
 
-def _event_kind_sql(op_col: str) -> str:
+def _span_kind_sql(op_col: str) -> str:
     """SQL expr mapping a span's `operation_name` to a ConversationEventKind.
 
     A span-level approximation of the chat taxonomy: agent invocations classify
@@ -1079,27 +1079,27 @@ def _event_kind_sql(op_col: str) -> str:
     )
 
 
-def make_conversation_events_query(
+def make_conversation_spans_query(
     pb: ParamBuilder,
     project_id: str,
     conversation_ids: Collection[str],
     *,
     started_after: datetime.datetime | None = None,
     started_before: datetime.datetime | None = None,
-    max_events: int = MAX_CONVERSATION_EVENTS,
+    max_spans: int = MAX_CONVERSATION_SPANS,
 ) -> str:
-    """Per-conversation events sequence for an explicit set of conversations.
+    """Per-conversation spans sequence for an explicit set of conversations.
 
     Mirrors `make_conversation_previews_query`: scoped to the page's already
     computed `conversation_id IN (...)` so the scan is bounded by the
     bloom-filter skip index plus the optional time range. Reads only narrow
     scalar columns (no message bodies), so it stays cheap across a list page.
 
-    Returns one row per conversation with an `events` array of per-span
+    Returns one row per conversation with an `spans` array of per-span
     tuples `(started_at, kind, trace_id, span_id, status_code, duration_ms)`
-    sorted by `started_at` and capped at `max_events` (the tail is dropped
+    sorted by `started_at` and capped at `max_spans` (the tail is dropped
     beyond the cap). `started_at` is carried only as the sort key; the handler
-    ignores it when building `AgentConversationEvent` rows.
+    ignores it when building `AgentConversationSpan` rows.
     """
     pid_slot = pb.add(project_id, param_type="String")
     ids_slot = pb.add(list(conversation_ids), param_type="Array(String)")
@@ -1114,13 +1114,13 @@ def make_conversation_events_query(
         started_before=started_before,
     )
     where = " AND ".join(where_conditions)
-    cap = int(max_events)
+    cap = int(max_spans)
     duration_ms = (
         "if(s.ended_at > s.started_at, "
         "toUnixTimestamp64Milli(s.ended_at) - toUnixTimestamp64Milli(s.started_at), "
         "0)"
     )
-    kind = _event_kind_sql("s.operation_name")
+    kind = _span_kind_sql("s.operation_name")
     return f"""
         SELECT s.conversation_id AS conversation_id,
                arraySlice(
@@ -1139,7 +1139,7 @@ def make_conversation_events_query(
                    ),
                    1,
                    {cap}
-               ) AS events
+               ) AS spans
         FROM spans s
         WHERE {where}
         GROUP BY conversation_id

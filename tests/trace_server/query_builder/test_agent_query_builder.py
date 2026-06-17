@@ -41,8 +41,8 @@ from weave.trace_server.query_builder.agent_query_builder import (
     make_agents_list_query,
     make_conversation_chat_spans_query,
     make_conversation_chat_turns_count_query,
-    make_conversation_events_query,
     make_conversation_previews_query,
+    make_conversation_spans_query,
     make_custom_attrs_schema_query,
     make_message_search_query,
     make_span_group_categorical_distributions_query,
@@ -370,16 +370,16 @@ class TestMakeConversationPreviewsQuery:
         assert "s.started_at < {genai_3:DateTime64(6)}" in query
 
 
-def test_make_conversation_events_query() -> None:
+def test_make_conversation_spans_query() -> None:
     # Scoped to the page's conversation_ids (like the previews query), reading
     # only narrow scalar columns: an ordered, capped array of per-span tuples
-    # aliased `events`. Kind is classified from operation_name; ERROR comes from
+    # aliased `spans`. Kind is classified from operation_name; ERROR comes from
     # status_code.
     pb = ParamBuilder("genai")
-    query = make_conversation_events_query(pb, "p1", ["conv-a", "conv-b"])
+    query = make_conversation_spans_query(pb, "p1", ["conv-a", "conv-b"])
     expected = """
         SELECT s.conversation_id AS conversation_id,
-               arraySlice(arraySort(x -> x.1, groupArray(tuple(s.started_at, multiIf(s.operation_name = 'invoke_agent', 'agent', s.operation_name = 'execute_tool', 'tool', 'assistant'), s.trace_id, s.span_id, s.status_code, if(s.ended_at > s.started_at, toUnixTimestamp64Milli(s.ended_at) - toUnixTimestamp64Milli(s.started_at), 0)))), 1, 200) AS events
+               arraySlice(arraySort(x -> x.1, groupArray(tuple(s.started_at, multiIf(s.operation_name = 'invoke_agent', 'agent', s.operation_name = 'execute_tool', 'tool', 'assistant'), s.trace_id, s.span_id, s.status_code, if(s.ended_at > s.started_at, toUnixTimestamp64Milli(s.ended_at) - toUnixTimestamp64Milli(s.started_at), 0)))), 1, 200) AS spans
         FROM spans s
         WHERE s.project_id = {genai_0:String}
           AND s.conversation_id IN {genai_1:Array(String)}
@@ -393,16 +393,16 @@ def test_make_conversation_events_query() -> None:
     )
 
 
-def test_make_conversation_events_query_with_time_range() -> None:
+def test_make_conversation_spans_query_with_time_range() -> None:
     pb = ParamBuilder("genai")
     start = datetime.datetime(2024, 1, 1, tzinfo=datetime.timezone.utc)
     end = datetime.datetime(2024, 1, 2, tzinfo=datetime.timezone.utc)
-    query = make_conversation_events_query(
+    query = make_conversation_spans_query(
         pb, "p1", ["conv-a", "conv-b"], started_after=start, started_before=end
     )
     expected = """
         SELECT s.conversation_id AS conversation_id,
-               arraySlice(arraySort(x -> x.1, groupArray(tuple(s.started_at, multiIf(s.operation_name = 'invoke_agent', 'agent', s.operation_name = 'execute_tool', 'tool', 'assistant'), s.trace_id, s.span_id, s.status_code, if(s.ended_at > s.started_at, toUnixTimestamp64Milli(s.ended_at) - toUnixTimestamp64Milli(s.started_at), 0)))), 1, 200) AS events
+               arraySlice(arraySort(x -> x.1, groupArray(tuple(s.started_at, multiIf(s.operation_name = 'invoke_agent', 'agent', s.operation_name = 'execute_tool', 'tool', 'assistant'), s.trace_id, s.span_id, s.status_code, if(s.ended_at > s.started_at, toUnixTimestamp64Milli(s.ended_at) - toUnixTimestamp64Milli(s.started_at), 0)))), 1, 200) AS spans
         FROM spans s
         WHERE s.project_id = {genai_0:String}
           AND s.conversation_id IN {genai_1:Array(String)}

@@ -26,11 +26,11 @@ MAX_AGENT_STATS_RESULT_ROWS = 10_000
 # Maximum number of traces to render in the multi-turn conversation chat view.
 MAX_CONVERSATION_CHAT_TURNS = 50
 
-# Maximum number of events returned per conversation when
-# `AgentSpansQueryReq.include_events` is set. Bounds the payload of the
-# per-row events sequence (the "minimap"); the client downsamples further
+# Maximum number of spans returned per conversation when
+# `AgentSpansQueryReq.include_spans` is set. Bounds the payload of the
+# per-row spans sequence (the "minimap"); the client downsamples further
 # for narrow columns. Conversations longer than this truncate their tail.
-MAX_CONVERSATION_EVENTS = 200
+MAX_CONVERSATION_SPANS = 200
 
 # ---------------------------------------------------------------------------
 # Chat view walk limits

@@ -24,9 +24,9 @@ from weave.trace_server.agents.constants import (
     MAX_INGEST_ERRORS_REPORTED,
     NO_CONVERSATION_LABEL,
 )
-from weave.trace_server.agents.conversation_events import (
-    event_feedback_marker,
-    parse_conversation_events,
+from weave.trace_server.agents.conversation_spans import (
+    parse_conversation_spans,
+    span_feedback_marker,
 )
 from weave.trace_server.agents.helpers import (
     genai_span_to_row,
@@ -43,9 +43,9 @@ from weave.trace_server.agents.types import (
     AGENT_CUSTOM_ATTR_SOURCE_VALUE_TYPES,
     AgentConversationChatReq,
     AgentConversationChatRes,
-    AgentConversationEvent,
-    AgentConversationEventFeedback,
     AgentConversationMessagePreview,
+    AgentConversationSpan,
+    AgentConversationSpanFeedback,
     AgentCustomAttrSchemaItem,
     AgentCustomAttrsSchemaReq,
     AgentCustomAttrsSchemaRes,
@@ -89,8 +89,8 @@ from weave.trace_server.query_builder.agent_query_builder import (
     make_agents_list_query,
     make_conversation_chat_spans_query,
     make_conversation_chat_turns_count_query,
-    make_conversation_events_query,
     make_conversation_previews_query,
+    make_conversation_spans_query,
     make_custom_attrs_schema_query,
     make_message_search_query,
     make_span_group_categorical_distributions_query,
@@ -189,8 +189,8 @@ class AgentQueryHandler:
             self._hydrate_group_distributions(req, groups, aliases[0])
         if _is_conversation_grouping(req.group_by):
             self._hydrate_conversation_previews(req, groups, aliases[0])
-            if req.include_events:
-                self._hydrate_conversation_events(req, groups, aliases[0])
+            if req.include_spans:
+                self._hydrate_conversation_spans(req, groups, aliases[0])
         return AgentSpansQueryRes(groups=groups, total_count=total)
 
     def _hydrate_conversation_previews(
@@ -237,18 +237,18 @@ class AgentQueryHandler:
             if preview is not None:
                 g.first_message, g.last_message = preview
 
-    def _hydrate_conversation_events(
+    def _hydrate_conversation_spans(
         self,
         req: AgentSpansQueryReq,
         groups: list[AgentSpanGroupRow],
         group_alias: str,
     ) -> None:
-        """Attach a per-conversation events sequence + feedback markers to rows.
+        """Attach a per-conversation spans sequence + feedback markers to rows.
 
         Runs one bounded query scoped to the page's conversation_ids that reads
         only scalar columns (no message bodies), then a single batched feedback
         query for those conversations and their turns. Best-effort: failures are
-        swallowed so the events minimap never fails the list query.
+        swallowed so the spans minimap never fails the list query.
         """
         conversation_ids: set[str] = set()
         for g in groups:
@@ -258,7 +258,7 @@ class AgentQueryHandler:
         if not conversation_ids:
             return
         pb = ParamBuilder(PARAM_NAMESPACE)
-        sql = make_conversation_events_query(
+        sql = make_conversation_spans_query(
             pb,
             req.project_id,
             conversation_ids,
@@ -268,10 +268,10 @@ class AgentQueryHandler:
         try:
             rows = _rows_as_dicts(self._query(sql, pb.get_params()))
         except Exception:
-            logger.exception("failed to hydrate conversation events")
+            logger.exception("failed to hydrate conversation spans")
             return
 
-        events_by_conv: dict[str, list[AgentConversationEvent]] = {}
+        spans_by_conv: dict[str, list[AgentConversationSpan]] = {}
         # Map each turn (trace_id) back to its conversation so turn-level
         # feedback can be bucketed without a second lookup.
         trace_to_conv: dict[str, str] = {}
@@ -279,13 +279,13 @@ class AgentQueryHandler:
             cid = safe_str(row.get("conversation_id"))
             if not cid:
                 continue
-            events = parse_conversation_events(row.get("events"))
-            events_by_conv[cid] = events
-            for event in events:
-                if event.trace_id:
-                    trace_to_conv.setdefault(event.trace_id, cid)
+            spans = parse_conversation_spans(row.get("spans"))
+            spans_by_conv[cid] = spans
+            for span in spans:
+                if span.trace_id:
+                    trace_to_conv.setdefault(span.trace_id, cid)
 
-        feedback_by_conv = self._fetch_conversation_events_feedback(
+        feedback_by_conv = self._fetch_conversation_spans_feedback(
             req.project_id, conversation_ids, trace_to_conv
         )
 
@@ -293,15 +293,15 @@ class AgentQueryHandler:
             cid = g.group_keys.get(group_alias)
             if not isinstance(cid, str):
                 continue
-            g.events = events_by_conv.get(cid, [])
-            g.events_feedback = feedback_by_conv.get(cid, [])
+            g.spans = spans_by_conv.get(cid, [])
+            g.spans_feedback = feedback_by_conv.get(cid, [])
 
-    def _fetch_conversation_events_feedback(
+    def _fetch_conversation_spans_feedback(
         self,
         project_id: str,
         conversation_ids: set[str],
         trace_to_conv: dict[str, str],
-    ) -> dict[str, list[AgentConversationEventFeedback]]:
+    ) -> dict[str, list[AgentConversationSpanFeedback]]:
         """Batch-fetch conversation- and turn-level feedback for one list page.
 
         One feedback query covering every conversation + turn target on the
@@ -310,7 +310,7 @@ class AgentQueryHandler:
         carry none). Step-level (span) feedback is intentionally not fetched —
         markers are anchored to turns for the list view. Best-effort.
         """
-        by_conv: dict[str, list[AgentConversationEventFeedback]] = {
+        by_conv: dict[str, list[AgentConversationSpanFeedback]] = {
             cid: [] for cid in conversation_ids
         }
         try:
@@ -320,19 +320,19 @@ class AgentQueryHandler:
                 trace_ids=list(trace_to_conv),
             )
         except Exception:
-            logger.exception("failed to hydrate conversation events feedback")
+            logger.exception("failed to hydrate conversation spans feedback")
             return by_conv
 
         for cid, items in grouped.by_conversation_id.items():
             if cid in by_conv:
                 by_conv[cid].extend(
-                    event_feedback_marker(raw, trace_id="") for raw in items
+                    span_feedback_marker(raw, trace_id="") for raw in items
                 )
         for tid, items in grouped.by_trace_id.items():
             conv_id = trace_to_conv.get(tid)
             if conv_id is not None and conv_id in by_conv:
                 by_conv[conv_id].extend(
-                    event_feedback_marker(raw, trace_id=tid) for raw in items
+                    span_feedback_marker(raw, trace_id=tid) for raw in items
                 )
         return by_conv
 

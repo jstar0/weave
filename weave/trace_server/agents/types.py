@@ -619,15 +619,15 @@ ConversationEventKind = Literal[
     "compaction",
     "unknown",
 ]
-"""Kind of a single conversation events event, mirroring the chat-view
+"""Kind of a single conversation spans event, mirroring the chat-view
 message taxonomy (AgentChatMessageType). Classified from span scalar columns (operation_name +
-status_code) on the cheap events path, not from message bodies."""
+status_code) on the cheap spans path, not from message bodies."""
 
 
-class AgentConversationEvent(BaseModel):
-    """One lightweight event in a conversation's events sequence.
+class AgentConversationSpan(BaseModel):
+    """One lightweight event in a conversation's spans sequence.
 
-    Populated only when `AgentSpansQueryReq.include_events` is set, via a
+    Populated only when `AgentSpansQueryReq.include_spans` is set, via a
     bounded second query that reads span scalar columns only (no message
     bodies). Events are ordered by `started_at`, which approximates — but does
     not exactly match — the detail chat view's parent/child tree-walk order.
@@ -642,13 +642,11 @@ class AgentConversationEvent(BaseModel):
     duration_ms: int = 0
 
 
-class AgentConversationEventFeedback(BaseModel):
-    """A feedback marker for a conversation's events sequence.
+class AgentConversationSpanFeedback(BaseModel):
+    """A feedback marker for a conversation's spans sequence.
 
-    Positioned client-side by matching `trace_id` (turn) against the events. The
-    backend returns only normalized facts — the `feedback_type` and any emoji
-    `reactions` (detoned `:shortcode:` aliases, e.g. `:thumbs_up:`); the client
-    decides how to render them (color, label, positivity).
+    Positioned client-side by matching `trace_id` (turn) against the spans.
+    `reactions` holds detoned emoji `:shortcode:` aliases (e.g. `:thumbs_up:`).
     """
 
     trace_id: str = ""
@@ -688,11 +686,11 @@ class AgentSpanGroupRow(BaseModel):
     # latest span carried no renderable message text.
     first_message: AgentConversationMessagePreview | None = None
     last_message: AgentConversationMessagePreview | None = None
-    # Per-conversation events sequence + feedback markers, populated only when
-    # AgentSpansQueryReq.include_events is set (conversation grouping only) via
-    # _hydrate_conversation_events. Empty otherwise.
-    events: list[AgentConversationEvent] = Field(default_factory=list)
-    events_feedback: list[AgentConversationEventFeedback] = Field(default_factory=list)
+    # Per-conversation spans sequence + feedback markers, populated only when
+    # AgentSpansQueryReq.include_spans is set (conversation grouping only) via
+    # _hydrate_conversation_spans. Empty otherwise.
+    spans: list[AgentConversationSpan] = Field(default_factory=list)
+    spans_feedback: list[AgentConversationSpanFeedback] = Field(default_factory=list)
     metrics: dict[str, AgentSpanStatsCell] = Field(default_factory=dict)
     distributions: dict[str, AgentSpanGroupDistributionItem] = Field(
         default_factory=dict
@@ -724,11 +722,11 @@ class AgentSpansQueryReq(BaseModel):
     # for broad list queries.
     include_details: bool = False
     # When true and grouping by conversation_id, attach a lightweight per-
-    # conversation events sequence (+ feedback markers) to each group row via
+    # conversation spans sequence (+ feedback markers) to each group row via
     # a bounded second query reading scalar columns only. Powers the
-    # conversations-list events minimap. Ignored for non-conversation
+    # conversations-list spans minimap. Ignored for non-conversation
     # groupings; cheap enough for list pages, unlike include_details.
-    include_events: bool = False
+    include_spans: bool = False
     sort_by: list[AgentSortBy] | None = None
     limit: int = Field(
         default=DEFAULT_AGENT_QUERY_LIMIT, ge=0, le=MAX_AGENT_QUERY_LIMIT

@@ -1,9 +1,9 @@
-"""Pure transforms for the conversation events sequence and its feedback
+"""Pure transforms for the conversation spans sequence and its feedback
 markers.
 
-These helpers shape raw ClickHouse output into the typed `AgentConversationEvent`
-/ `AgentConversationEventFeedback` models surfaced when
-`AgentSpansQueryReq.include_events` is set. They hold no database or `self`
+These helpers shape raw ClickHouse output into the typed `AgentConversationSpan`
+/ `AgentConversationSpanFeedback` models surfaced when
+`AgentSpansQueryReq.include_spans` is set. They hold no database or `self`
 state — the query execution lives in `clickhouse.py`, which imports from here —
 so they can be reasoned about and tested in isolation.
 """
@@ -14,8 +14,8 @@ import emoji
 
 from weave.trace_server.agents.schema import StatusCodeLiteral
 from weave.trace_server.agents.types import (
-    AgentConversationEvent,
-    AgentConversationEventFeedback,
+    AgentConversationSpan,
+    AgentConversationSpanFeedback,
     ConversationEventKind,
 )
 from weave.trace_server.emoji_util import detone_emojis
@@ -38,17 +38,17 @@ _EVENT_KINDS: frozenset[ConversationEventKind] = frozenset(
 _STATUS_CODES: frozenset[StatusCodeLiteral] = frozenset(get_args(StatusCodeLiteral))
 
 
-def parse_conversation_events(raw: object) -> list[AgentConversationEvent]:
-    """Parse a conversation's `events` array into typed events.
+def parse_conversation_spans(raw: object) -> list[AgentConversationSpan]:
+    """Parse a conversation's `spans` array into typed spans.
 
     Defensive: skips malformed tuples and coerces unknown kinds to "unknown" so
-    one bad row never breaks the best-effort events hydration. Tuple shape is
+    one bad row never breaks the best-effort spans hydration. Tuple shape is
     `(started_at, kind, trace_id, span_id, status_code, duration_ms)`;
     `started_at` was only the sort key and is dropped here.
     """
     if not isinstance(raw, (list, tuple)):
         return []
-    events: list[AgentConversationEvent] = []
+    spans: list[AgentConversationSpan] = []
     for item in raw:
         if not isinstance(item, (list, tuple)) or len(item) < 6:
             continue
@@ -58,8 +58,8 @@ def parse_conversation_events(raw: object) -> list[AgentConversationEvent]:
         status: StatusCodeLiteral = coerce_literal(
             safe_str(item[4]), _STATUS_CODES, "UNSET"
         )
-        events.append(
-            AgentConversationEvent(
+        spans.append(
+            AgentConversationSpan(
                 kind=kind,
                 trace_id=safe_str(item[2]),
                 span_id=safe_str(item[3]),
@@ -67,7 +67,7 @@ def parse_conversation_events(raw: object) -> list[AgentConversationEvent]:
                 duration_ms=safe_int(item[5]),
             )
         )
-    return events
+    return spans
 
 
 def _feedback_reactions(feedback_type: str, raw: dict[str, Any]) -> list[str]:
@@ -92,12 +92,12 @@ def _feedback_reactions(feedback_type: str, raw: dict[str, Any]) -> list[str]:
     return []
 
 
-def event_feedback_marker(
+def span_feedback_marker(
     raw: dict[str, Any], *, trace_id: str
-) -> AgentConversationEventFeedback:
-    """Shape a raw feedback row into a positioned events feedback marker."""
+) -> AgentConversationSpanFeedback:
+    """Shape a raw feedback row into a positioned spans feedback marker."""
     feedback_type = safe_str(raw.get("feedback_type"))
-    return AgentConversationEventFeedback(
+    return AgentConversationSpanFeedback(
         trace_id=trace_id,
         feedback_type=feedback_type,
         reactions=_feedback_reactions(feedback_type, raw),
