@@ -385,7 +385,7 @@ def test_group_by_conversation_id_events_off_by_default(ch_server):
 def test_group_by_conversation_id_events_and_feedback(ch_server):
     """include_events attaches an ordered per-span events sequence (kinds
     from operation_name, ERROR surfaced via status) plus turn-anchored feedback
-    markers with derived sentiment.
+    markers carrying the feedback_type and any detoned emoji reactions.
     """
     project_id = _make_project_id("conv-events")
     now = datetime.datetime.now(tz=datetime.timezone.utc)
@@ -468,11 +468,14 @@ def test_group_by_conversation_id_events_and_feedback(ch_server):
     assert row.events[-1].trace_id == trace_b
     assert any(e.span_id == tool_span for e in row.events)
 
-    # Turn-anchored feedback markers with derived sentiment.
+    # Turn-anchored feedback markers carry normalized facts: the feedback_type
+    # and any detoned emoji reactions (empty for a note). The client maps these
+    # to colors/labels.
     by_trace = {f.trace_id: f for f in row.events_feedback}
-    assert by_trace[trace_a].sentiment == "positive"
     assert by_trace[trace_a].feedback_type == REACTION_FEEDBACK_TYPE
-    assert by_trace[trace_b].sentiment == "note"
+    assert by_trace[trace_a].reactions == [":thumbs_up:"]
+    assert by_trace[trace_b].feedback_type == NOTE_FEEDBACK_TYPE
+    assert by_trace[trace_b].reactions == []
 
 
 def test_group_by_conversation_id_filters_numeric_aggregates(ch_server):

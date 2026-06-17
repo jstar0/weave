@@ -624,16 +624,6 @@ message taxonomy (AgentChatMessageType). Classified from span scalar columns (op
 status_code) on the cheap events path, not from message bodies."""
 
 
-ConversationEventSentiment = Literal[
-    "positive",
-    "negative",
-    "note",
-    "score",
-    "neutral",
-]
-"""Coarse sentiment of a feedback marker; drives its color on the client."""
-
-
 class AgentConversationEvent(BaseModel):
     """One lightweight event in a conversation's events sequence.
 
@@ -648,7 +638,6 @@ class AgentConversationEvent(BaseModel):
     # turn (`trace_id`) or step (`span_id`).
     trace_id: str = ""
     span_id: str = ""
-    # Span status_code; "ERROR" overrides the kind color on the client.
     status: StatusCodeLiteral = "UNSET"
     duration_ms: int = 0
 
@@ -657,14 +646,18 @@ class AgentConversationEventFeedback(BaseModel):
     """A feedback marker for a conversation's events sequence.
 
     Positioned client-side by matching `span_id` (step-level) or `trace_id`
-    (turn-level) against the events; `sentiment` drives the marker
-    color (👍 positive / 👎 negative / 📝 note / score).
+    (turn-level) against the events. The backend returns only normalized facts —
+    the `feedback_type` and any emoji `reactions` (detoned `:shortcode:` aliases,
+    e.g. `:thumbs_up:`); the client decides how to render them (color, label,
+    positivity).
     """
 
     trace_id: str = ""
     span_id: str = ""
-    sentiment: ConversationEventSentiment = "neutral"
     feedback_type: str = ""
+    # Detoned emoji aliases attached to this feedback (a reaction emoji, or the
+    # thumbs in an agent user feedback's scorer_tags). Empty for note/score.
+    reactions: list[str] = Field(default_factory=list)
 
 
 class AgentSpanGroupRow(BaseModel):
