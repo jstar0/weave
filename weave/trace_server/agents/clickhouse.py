@@ -716,13 +716,24 @@ class AgentWriteHandler:
         GenAI extraction — the caller is responsible for constructing a
         fully populated ``AgentSpanCHInsertable``.
         """
+        self.insert_spans([span])
+
+    def insert_spans(self, spans: list[AgentSpanCHInsertable]) -> None:
+        """Bulk-insert pre-built spans into the spans table in one round-trip.
+
+        Batched twin of `insert_span` for callers that accumulate many spans
+        (e.g. the scoring worker scoring a batch of calls) and want to avoid a
+        ClickHouse insert per span.
+        """
+        if not spans:
+            return
         insert_with_empty_query_retry(
             self._ch_client,
             "spans",
-            data=[genai_span_to_row(span)],
+            data=[genai_span_to_row(s) for s in spans],
             column_names=ALL_SPAN_INSERT_COLUMNS,
         )
-        record_db_insert(table="spans", count=1)
+        record_db_insert(table="spans", count=len(spans))
 
 
 # ---------------------------------------------------------------------------
