@@ -541,7 +541,7 @@ class AgentSpanGroupDistributionSpec(BaseModel):
         return self
 
     def custom_attr_source(self) -> AgentCustomAttrSource:
-        """Return ``value.source`` narrowed to ``AgentCustomAttrSource``.
+        """Return `value.source` narrowed to `AgentCustomAttrSource`.
 
         The model validator guarantees this at construction time; this helper
         re-checks each literal so callers avoid `cast()` at use sites.
@@ -613,7 +613,7 @@ ConversationEventKind = Literal[
     "unknown",
 ]
 """Kind of a single conversation events event, mirroring the chat-view
-message taxonomy. Classified from span scalar columns (operation_name +
+message taxonomy (AgentChatMessageType). Classified from span scalar columns (operation_name +
 status_code) on the cheap events path, not from message bodies."""
 
 
@@ -630,28 +630,27 @@ ConversationEventSentiment = Literal[
 class AgentConversationEvent(BaseModel):
     """One lightweight event in a conversation's events sequence.
 
-    Populated only when ``AgentSpansQueryReq.include_events`` is set, via a
+    Populated only when `AgentSpansQueryReq.include_events` is set, via a
     bounded second query that reads span scalar columns only (no message
-    bodies). Events are ordered by ``started_at``, which approximates — but does
+    bodies). Events are ordered by `started_at`, which approximates — but does
     not exactly match — the detail chat view's parent/child tree-walk order.
     """
 
     kind: ConversationEventKind = "unknown"
     # Raw span identifiers so client-side feedback markers can be positioned by
-    # turn (``trace_id``) or step (``span_id``).
+    # turn (`trace_id`) or step (`span_id`).
     trace_id: str = ""
     span_id: str = ""
-    # Span status_code, e.g. "OK" / "ERROR" / "UNSET". "ERROR" overrides the
-    # kind color on the client.
-    status: str = ""
+    # Span status_code; "ERROR" overrides the kind color on the client.
+    status: StatusCodeLiteral = "UNSET"
     duration_ms: int = 0
 
 
 class AgentConversationEventFeedback(BaseModel):
     """A feedback marker for a conversation's events sequence.
 
-    Positioned client-side by matching ``span_id`` (step-level) or ``trace_id``
-    (turn-level) against the events; ``sentiment`` drives the marker
+    Positioned client-side by matching `span_id` (step-level) or `trace_id`
+    (turn-level) against the events; `sentiment` drives the marker
     color (👍 positive / 👎 negative / 📝 note / score).
     """
 
@@ -695,9 +694,7 @@ class AgentSpanGroupRow(BaseModel):
     # AgentSpansQueryReq.include_events is set (conversation grouping only) via
     # _hydrate_conversation_events. Empty otherwise.
     events: list[AgentConversationEvent] = Field(default_factory=list)
-    events_feedback: list[AgentConversationEventFeedback] = Field(
-        default_factory=list
-    )
+    events_feedback: list[AgentConversationEventFeedback] = Field(default_factory=list)
     metrics: dict[str, AgentSpanStatsCell] = Field(default_factory=dict)
     distributions: dict[str, AgentSpanGroupDistributionItem] = Field(
         default_factory=dict

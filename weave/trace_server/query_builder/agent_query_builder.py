@@ -15,7 +15,7 @@ import datetime
 import re
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
-from typing import Any, NamedTuple, TypeAlias
+from typing import Any, NamedTuple, TypeAlias, TypeVar
 
 from weave.trace_server.agents import semconv
 from weave.trace_server.agents.constants import (
@@ -1029,15 +1029,15 @@ def make_conversation_previews_query(
 ) -> str:
     """First/last message previews for an explicit set of conversations.
 
-    Deliberately scoped to ``conversation_id IN (...)`` — the page's already
-    computed conversation_ids — so the wide ``input_messages`` / ``output_messages``
+    Deliberately scoped to `conversation_id IN (...)` — the page's already
+    computed conversation_ids — so the wide `input_messages` / `output_messages`
     columns are only read for the conversations actually shown, not for every
-    span matching the list filters. (A grouped ``argMin``/``argMax`` folded into
+    span matching the list filters. (A grouped `argMin`/`argMax` folded into
     the main list query would read those columns for the entire filter match
-    before LIMIT.) The bloom-filter skip index on ``conversation_id`` plus the
+    before LIMIT.) The bloom-filter skip index on `conversation_id` plus the
     optional time range bound the scan further.
 
-    ``argMinIf``/``argMaxIf`` pick the earliest input and latest output span that
+    `argMinIf`/`argMaxIf` pick the earliest input and latest output span that
     actually carries messages; the handler turns the arrays into preview text.
     """
     pid_slot = pb.add(project_id, param_type="String")
@@ -1064,12 +1064,12 @@ def make_conversation_previews_query(
 
 
 def _event_kind_sql(op_col: str) -> str:
-    """SQL expr mapping a span's ``operation_name`` to a ConversationEventKind.
+    """SQL expr mapping a span's `operation_name` to a ConversationEventKind.
 
     A span-level approximation of the message-level chat taxonomy: agent
     invocations and tool executions are classified directly; every other span
     (LLM / content) is treated as assistant output. The leading per-turn
-    ``user`` event is synthesized client-side from trace boundaries, since
+    `user` event is synthesized client-side from trace boundaries, since
     detecting the user prompt requires reading message bodies.
     """
     return (
@@ -1091,16 +1091,16 @@ def make_conversation_events_query(
 ) -> str:
     """Per-conversation events sequence for an explicit set of conversations.
 
-    Mirrors ``make_conversation_previews_query``: scoped to the page's already
-    computed ``conversation_id IN (...)`` so the scan is bounded by the
+    Mirrors `make_conversation_previews_query`: scoped to the page's already
+    computed `conversation_id IN (...)` so the scan is bounded by the
     bloom-filter skip index plus the optional time range. Reads only narrow
     scalar columns (no message bodies), so it stays cheap across a list page.
 
-    Returns one row per conversation with an ``events`` array of per-span
-    tuples ``(started_at, kind, trace_id, span_id, status_code, duration_ms)``
-    sorted by ``started_at`` and capped at ``max_events`` (the tail is dropped
-    beyond the cap). ``started_at`` is carried only as the sort key; the handler
-    ignores it when building ``AgentConversationEvent`` rows.
+    Returns one row per conversation with an `events` array of per-span
+    tuples `(started_at, kind, trace_id, span_id, status_code, duration_ms)`
+    sorted by `started_at` and capped at `max_events` (the tail is dropped
+    beyond the cap). `started_at` is carried only as the sort key; the handler
+    ignores it when building `AgentConversationEvent` rows.
     """
     pid_slot = pb.add(project_id, param_type="String")
     ids_slot = pb.add(list(conversation_ids), param_type="Array(String)")
@@ -1115,8 +1115,6 @@ def make_conversation_events_query(
         started_before=started_before,
     )
     where = " AND ".join(where_conditions)
-    # `max_events` is a trusted server-side int (not user input), so inlining it
-    # as the arraySlice length is injection-safe.
     cap = int(max_events)
     duration_ms = (
         "if(s.ended_at > s.started_at, "
@@ -1680,3 +1678,24 @@ def safe_str(val: Any) -> str:
     if val is None:
         return ""
     return str(val)
+
+
+_LiteralT = TypeVar("_LiteralT", bound=str)
+
+
+def coerce_literal(
+    val: Any, allowed: frozenset[_LiteralT], default: _LiteralT
+) -> _LiteralT:
+    """Narrow an untyped value to one of `allowed`, falling back to `default`.
+
+    Turns a raw ClickHouse scalar into a Literal-typed value without letting an
+    unexpected input raise downstream: anything not in `allowed` becomes
+    `default`. `allowed` is typically `frozenset(get_args(SomeLiteral))`.
+
+    Returns the matching member of `allowed` (already typed `_LiteralT`) rather
+    than `val` itself, so no cast is needed.
+    """
+    for candidate in allowed:
+        if candidate == val:
+            return candidate
+    return default

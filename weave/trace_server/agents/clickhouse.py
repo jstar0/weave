@@ -11,7 +11,7 @@ import datetime
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias, TypeVar, cast, get_args
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias, TypeVar, cast
 
 from weave.shared import refs_internal as ri
 from weave.trace_server.agents.chat_view import (
@@ -23,6 +23,10 @@ from weave.trace_server.agents.constants import (
     CONVERSATION_PREVIEW_CHARS,
     MAX_INGEST_ERRORS_REPORTED,
     NO_CONVERSATION_LABEL,
+)
+from weave.trace_server.agents.conversation_events import (
+    event_feedback_marker,
+    parse_conversation_events,
 )
 from weave.trace_server.agents.helpers import (
     genai_span_to_row,
@@ -68,19 +72,12 @@ from weave.trace_server.agents.types import (
     AgentVersionSchema,
     AgentVersionsQueryReq,
     AgentVersionsQueryRes,
-    ConversationEventKind,
-    ConversationEventSentiment,
     GenAIOTelExportReq,
     GenAIOTelExportRes,
     group_by_ref_alias,
 )
 from weave.trace_server.clickhouse.utilities import insert_with_empty_query_retry
 from weave.trace_server.datadog import record_db_insert
-from weave.trace_server.interface.feedback_types import (
-    NOTE_FEEDBACK_TYPE,
-    REACTION_FEEDBACK_TYPE,
-    RUNNABLE_FEEDBACK_TYPE_PREFIX,
-)
 from weave.trace_server.opentelemetry.genai_extraction import extract_genai_span
 from weave.trace_server.opentelemetry.helpers import AttributePathConflictError
 from weave.trace_server.opentelemetry.python_spans import Resource, Span
@@ -158,7 +155,7 @@ class AgentQueryHandler:
     Takes a `query_fn` (typically the server's `_query` method) so queries
     participate in the same logging / ddtrace / error-handling wrapper as the
     rest of the trace server. Also takes a `feedback_query_fn` (the server's
-    `feedback_query` method), invoked only when ``include_feedback=True`` to
+    `feedback_query` method), invoked only when `include_feedback=True` to
     fold agent-target feedback into the chat response.
     """
 
@@ -282,7 +279,7 @@ class AgentQueryHandler:
             cid = safe_str(row.get("conversation_id"))
             if not cid:
                 continue
-            events = _parse_conversation_events(row.get("events"))
+            events = parse_conversation_events(row.get("events"))
             events_by_conv[cid] = events
             for event in events:
                 if event.trace_id:
@@ -329,13 +326,13 @@ class AgentQueryHandler:
         for cid, items in grouped.by_conversation_id.items():
             if cid in by_conv:
                 by_conv[cid].extend(
-                    _event_feedback_marker(raw, trace_id="") for raw in items
+                    event_feedback_marker(raw, trace_id="") for raw in items
                 )
         for tid, items in grouped.by_trace_id.items():
-            cid = trace_to_conv.get(tid)
-            if cid is not None and cid in by_conv:
-                by_conv[cid].extend(
-                    _event_feedback_marker(raw, trace_id=tid) for raw in items
+            conv_id = trace_to_conv.get(tid)
+            if conv_id is not None and conv_id in by_conv:
+                by_conv[conv_id].extend(
+                    event_feedback_marker(raw, trace_id=tid) for raw in items
                 )
         return by_conv
 
@@ -823,9 +820,9 @@ class AgentWriteHandler:
     def insert_span(self, span: AgentSpanCHInsertable) -> None:
         """Insert a single pre-built span into the spans table.
 
-        Unlike ``insert_otel_spans`` this skips OTel protobuf parsing and
+        Unlike `insert_otel_spans` this skips OTel protobuf parsing and
         GenAI extraction — the caller is responsible for constructing a
-        fully populated ``AgentSpanCHInsertable``.
+        fully populated `AgentSpanCHInsertable`.
         """
         insert_with_empty_query_retry(
             self._ch_client,
@@ -1021,72 +1018,6 @@ def _message_preview(
     if len(text) > CONVERSATION_PREVIEW_CHARS:
         text = text[:CONVERSATION_PREVIEW_CHARS].rstrip() + "…"
     return AgentConversationMessagePreview(role=role, text=text)
-
-
-# Set of valid events-event kinds, used to coerce unexpected SQL values to
-# "unknown" rather than letting Pydantic reject a whole best-effort row.
-_EVENT_KINDS: frozenset[str] = frozenset(get_args(ConversationEventKind))
-
-# Reaction emojis treated as negative sentiment for events markers; every
-# other reaction (👍, ❤️, 🎉, …) is treated as positive.
-_NEGATIVE_REACTION_EMOJIS: frozenset[str] = frozenset({"👎"})
-
-
-def _parse_conversation_events(raw: object) -> list[AgentConversationEvent]:
-    """Parse a conversation's ``events`` array into typed events.
-
-    Defensive: skips malformed tuples and coerces unknown kinds to "unknown" so
-    one bad row never breaks the best-effort events hydration. Tuple shape is
-    ``(started_at, kind, trace_id, span_id, status_code, duration_ms)``;
-    ``started_at`` was only the sort key and is dropped here.
-    """
-    if not isinstance(raw, (list, tuple)):
-        return []
-    events: list[AgentConversationEvent] = []
-    for item in raw:
-        if not isinstance(item, (list, tuple)) or len(item) < 6:
-            continue
-        kind_raw = safe_str(item[1])
-        kind = cast(
-            ConversationEventKind,
-            kind_raw if kind_raw in _EVENT_KINDS else "unknown",
-        )
-        events.append(
-            AgentConversationEvent(
-                kind=kind,
-                trace_id=safe_str(item[2]),
-                span_id=safe_str(item[3]),
-                status=safe_str(item[4]),
-                duration_ms=safe_int(item[5]),
-            )
-        )
-    return events
-
-
-def _event_feedback_sentiment(
-    feedback_type: str, payload: object
-) -> ConversationEventSentiment:
-    """Map a feedback row to a coarse sentiment used to color its marker."""
-    if feedback_type == REACTION_FEEDBACK_TYPE:
-        emoji = payload.get("emoji") if isinstance(payload, dict) else None
-        return "negative" if emoji in _NEGATIVE_REACTION_EMOJIS else "positive"
-    if feedback_type == NOTE_FEEDBACK_TYPE:
-        return "note"
-    if feedback_type.startswith(RUNNABLE_FEEDBACK_TYPE_PREFIX):
-        return "score"
-    return "neutral"
-
-
-def _event_feedback_marker(
-    raw: dict[str, Any], *, trace_id: str
-) -> AgentConversationEventFeedback:
-    """Shape a raw feedback row into a positioned events feedback marker."""
-    feedback_type = safe_str(raw.get("feedback_type"))
-    return AgentConversationEventFeedback(
-        trace_id=trace_id,
-        sentiment=_event_feedback_sentiment(feedback_type, raw.get("payload")),
-        feedback_type=feedback_type,
-    )
 
 
 def _datetime_or_none(val: object) -> datetime.datetime | None:
