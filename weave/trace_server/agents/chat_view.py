@@ -70,6 +70,22 @@ class TokenTotals:
     output_tokens: int
     reasoning_tokens: int
     reasoning_content: str | None
+    # Query-time costs (USD). None means no contributing span had a price, so
+    # the cost is unknown rather than 0 (mirrors AgentSpanSchema cost columns).
+    input_cost: float | None = None
+    output_cost: float | None = None
+    total_cost: float | None = None
+
+
+def _add_optional_cost(acc: float | None, value: float | None) -> float | None:
+    """Sum two optional costs, treating None as "no contribution".
+
+    Stays None until a non-None value appears, so a subtree of entirely
+    unpriced spans reports None (unknown) rather than 0.0.
+    """
+    if value is None:
+        return acc
+    return (acc or 0.0) + value
 
 
 def _datetime_sort_seconds(dt: datetime | None) -> float:
@@ -156,6 +172,7 @@ def build_trace_chat(
     root_status_code: str | None = None
     provider: str | None = None
     total_duration_ms: int | None = None
+    total_cost: float | None = None
 
     if spans:
         root = _select_root_span(spans)
@@ -170,6 +187,9 @@ def build_trace_chat(
         # whole turn — not a sum of child durations (which would double
         # count overlapping subagents / parallel tool calls).
         total_duration_ms = _compute_duration_ms(root.started_at, root.ended_at)
+        # Cost, unlike duration, IS a sum across every span in the trace.
+        for span in spans:
+            total_cost = _add_optional_cost(total_cost, span.total_cost)
 
     return AgentTraceChatRes(
         trace_id=trace_id,
@@ -179,6 +199,7 @@ def build_trace_chat(
         status_code=root_status_code,
         provider=provider,
         total_duration_ms=total_duration_ms,
+        total_cost=total_cost,
         messages=messages,
     )
 
@@ -604,11 +625,14 @@ def _input_content_refs(spans: list[AgentSpanSchema]) -> list[str]:
 
 
 def _sum_descendant_tokens(node: SpanNode) -> TokenTotals:
-    """Sum input, output, and reasoning tokens across a subtree."""
+    """Sum input, output, and reasoning tokens (and costs) across a subtree."""
     input_t = node.span.input_tokens or 0
     output_t = node.span.output_tokens or 0
     reasoning_t = node.span.reasoning_tokens or 0
     reasoning_text = node.span.reasoning_content
+    input_cost = node.span.input_cost
+    output_cost = node.span.output_cost
+    total_cost = node.span.total_cost
     for child in node.children:
         child_totals = _sum_descendant_tokens(child)
         input_t += child_totals.input_tokens
@@ -616,7 +640,18 @@ def _sum_descendant_tokens(node: SpanNode) -> TokenTotals:
         reasoning_t += child_totals.reasoning_tokens
         if child_totals.reasoning_content and not reasoning_text:
             reasoning_text = child_totals.reasoning_content
-    return TokenTotals(input_t, output_t, reasoning_t, reasoning_text)
+        input_cost = _add_optional_cost(input_cost, child_totals.input_cost)
+        output_cost = _add_optional_cost(output_cost, child_totals.output_cost)
+        total_cost = _add_optional_cost(total_cost, child_totals.total_cost)
+    return TokenTotals(
+        input_t,
+        output_t,
+        reasoning_t,
+        reasoning_text,
+        input_cost=input_cost,
+        output_cost=output_cost,
+        total_cost=total_cost,
+    )
 
 
 def _find_user_message(spans: list[AgentSpanSchema]) -> AgentChatMessage | None:
@@ -682,6 +717,9 @@ def _emit_assistant_message(
             output_tokens=span.output_tokens or 0,
             reasoning_tokens=span.reasoning_tokens or 0,
             reasoning_content=span.reasoning_content,
+            input_cost=span.input_cost,
+            output_cost=span.output_cost,
+            total_cost=span.total_cost,
         )
 
     return AgentChatMessage(
@@ -698,6 +736,9 @@ def _emit_assistant_message(
             reasoning_tokens=totals.reasoning_tokens,
             input_tokens=totals.input_tokens or span.input_tokens,
             output_tokens=totals.output_tokens or span.output_tokens,
+            input_cost=totals.input_cost,
+            output_cost=totals.output_cost,
+            total_cost=totals.total_cost,
             duration_ms=_compute_duration_ms(span.started_at, span.ended_at),
             status=span.status_code,
             content_refs=_directional_content_refs(

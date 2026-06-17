@@ -32,7 +32,10 @@ from weave.trace_server.interface.query import Query
 from weave.trace_server.orm import ParamBuilder
 from weave.trace_server.query_builder.agent_query_builder import (
     CHAT_VIEW_COLS,
+    QUALIFIED_CHAT_VIEW_COLS,
+    QUALIFIED_SPANS_COST_COLS,
     SPAN_SORTABLE_COLS,
+    SPANS_COST_COLS,
     SPANS_LIST_COLS,
     build_order_by,
     make_agent_versions_count_query,
@@ -1033,21 +1036,25 @@ class TestResolveGroupBy:
 
 class TestMakeTraceDetailSpansQuery:
     def test_basic(self) -> None:
+        # This query is always cost-augmented (the chat/detail views render
+        # per-message and per-trace cost), so it reads from the cost source and
+        # projects the cost columns. Asserted structurally rather than via an
+        # exact snapshot to avoid coupling to the cost-source SQL.
         pb = ParamBuilder("genai")
         query = make_trace_detail_spans_query(pb, "p1", "t1")
 
-        expected = f"""
-            SELECT {CHAT_VIEW_COLS} FROM spans s
-            WHERE s.project_id = {{genai_0:String}}
-            AND s.trace_id = {{genai_1:String}}
-            ORDER BY s.started_at ASC
-        """
-        assert_sql(
-            expected,
-            {"genai_0": "p1", "genai_1": "t1"},
-            query,
-            pb.get_params(),
-        )
+        normalized = " ".join(query.split())
+        assert CHAT_VIEW_COLS in normalized
+        assert SPANS_COST_COLS in normalized
+        # Cost-augmented source: joins ranked model prices and selects the
+        # match sentinel.
+        assert "price_matched" in normalized
+        assert "llm_token_prices" in normalized
+        assert "FROM ( SELECT s.*" in normalized
+        assert "s.trace_id = {genai_1:String}" in normalized
+        assert "ORDER BY s.started_at ASC" in normalized
+        assert pb.get_params()["genai_0"] == "p1"
+        assert pb.get_params()["genai_1"] == "t1"
 
 
 # ============================================================================
@@ -1413,33 +1420,30 @@ class TestMakeMessageSearchQuery:
 
 class TestMakeConversationChatSpansQuery:
     def test_basic(self) -> None:
+        # Always cost-augmented (per-message + per-turn cost in the multi-turn
+        # chat view); asserted structurally to avoid coupling to cost-source SQL.
         pb = ParamBuilder("genai")
         query = make_conversation_chat_spans_query(
             pb,
             AgentConversationChatReq(project_id="p1", conversation_id="c1"),
         )
 
-        expected = f"""
-            SELECT {", ".join(f"s.{c} AS {c}" for c in CHAT_VIEW_COLS.split(", "))}
-            FROM spans s
-            INNER JOIN (
-                SELECT trace_id, min(started_at) AS turn_started_at
-                FROM spans
-                WHERE project_id = {{genai_0:String}}
-                AND conversation_id = {{genai_1:String}}
-                GROUP BY trace_id
-                ORDER BY turn_started_at DESC, trace_id DESC
-                LIMIT {{genai_2:UInt64}} OFFSET {{genai_3:UInt64}}
-            ) t ON s.trace_id = t.trace_id
-            WHERE s.project_id = {{genai_0:String}}
-            ORDER BY t.turn_started_at ASC, t.trace_id ASC, s.started_at ASC
-        """
-        assert_sql(
-            expected,
-            {"genai_0": "p1", "genai_1": "c1", "genai_2": 50, "genai_3": 0},
-            query,
-            pb.get_params(),
+        normalized = " ".join(query.split())
+        assert QUALIFIED_CHAT_VIEW_COLS in normalized
+        assert QUALIFIED_SPANS_COST_COLS in normalized
+        assert "price_matched" in normalized
+        assert "FROM ( SELECT s.*" in normalized
+        assert "INNER JOIN (" in normalized
+        assert "ON s.trace_id = t.trace_id" in normalized
+        assert (
+            "ORDER BY t.turn_started_at ASC, t.trace_id ASC, s.started_at ASC"
+            in normalized
         )
+        params = pb.get_params()
+        assert params["genai_0"] == "p1"
+        assert params["genai_1"] == "c1"
+        assert params["genai_2"] == 50
+        assert params["genai_3"] == 0
 
     def test_with_pagination(self) -> None:
         pb = ParamBuilder("genai")
@@ -1450,27 +1454,11 @@ class TestMakeConversationChatSpansQuery:
             ),
         )
 
-        expected = f"""
-            SELECT {", ".join(f"s.{c} AS {c}" for c in CHAT_VIEW_COLS.split(", "))}
-            FROM spans s
-            INNER JOIN (
-                SELECT trace_id, min(started_at) AS turn_started_at
-                FROM spans
-                WHERE project_id = {{genai_0:String}}
-                AND conversation_id = {{genai_1:String}}
-                GROUP BY trace_id
-                ORDER BY turn_started_at DESC, trace_id DESC
-                LIMIT {{genai_2:UInt64}} OFFSET {{genai_3:UInt64}}
-            ) t ON s.trace_id = t.trace_id
-            WHERE s.project_id = {{genai_0:String}}
-            ORDER BY t.turn_started_at ASC, t.trace_id ASC, s.started_at ASC
-        """
-        assert_sql(
-            expected,
-            {"genai_0": "p1", "genai_1": "c1", "genai_2": 10, "genai_3": 20},
-            query,
-            pb.get_params(),
-        )
+        params = pb.get_params()
+        # limit/offset slots flow through to the turns subquery.
+        assert params["genai_2"] == 10
+        assert params["genai_3"] == 20
+        assert "price_matched" in " ".join(query.split())
 
     def test_limit_rejected_above_max_turns(self) -> None:
         with pytest.raises(ValidationError):

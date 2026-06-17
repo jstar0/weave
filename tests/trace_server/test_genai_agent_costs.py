@@ -23,6 +23,9 @@ from weave.trace_server.agents.types import (
     AgentSpanStatsMetricSpec,
     AgentSpanStatsReq,
     AgentSpanValueRef,
+    AgentsQueryReq,
+    AgentTraceChatReq,
+    AgentVersionsQueryReq,
 )
 
 # Per-token prices used by the tests. Small, exact, and unlikely to collide
@@ -255,3 +258,82 @@ def test_spans_stats_total_cost_metric(ch_server):
     per_span = 1000 * _PROMPT_COST + 500 * _COMPLETION_COST
     total = sum(float(row.get("sum_cost") or 0) for row in res.rows)
     assert total == pytest.approx(2 * per_span)
+
+
+def test_trace_chat_includes_cost(ch_server):
+    """The trace chat view sums per-span cost into the trace total."""
+    project_id = _make_project_id("span-costs-chat")
+    model = f"test-cost-model-{uuid.uuid4().hex}"
+    trace_id = uuid.uuid4().hex
+    _insert_project_price(ch_server.ch_client, project_id, model)
+    _insert_spans(
+        ch_server.ch_client,
+        [
+            _make_span(
+                project_id,
+                trace_id=trace_id,
+                span_id=uuid.uuid4().hex,
+                request_model=model,
+                operation_name="invoke_agent",
+                output_messages=[{"role": "assistant", "content": "hello"}],
+                input_tokens=1000,
+                output_tokens=500,
+            )
+        ],
+    )
+
+    res = ch_server.agent_traces_chat(
+        AgentTraceChatReq(project_id=project_id, trace_id=trace_id)
+    )
+    per_span = 1000 * _PROMPT_COST + 500 * _COMPLETION_COST
+    assert res.total_cost == pytest.approx(per_span)
+    assistant = next(
+        m for m in res.messages if m.type == "assistant_message"
+    )
+    assert assistant.assistant_message.total_cost == pytest.approx(per_span)
+
+
+def test_agents_query_includes_cost(ch_server):
+    """agents_query / agent_versions_query fill total_cost when include_costs is set."""
+    project_id = _make_project_id("span-costs-agents")
+    model = f"test-cost-model-{uuid.uuid4().hex}"
+    agent_name = f"agent-{uuid.uuid4().hex}"
+    version = "v1"
+    _insert_project_price(ch_server.ch_client, project_id, model)
+    _insert_spans(
+        ch_server.ch_client,
+        [
+            _make_span(
+                project_id,
+                request_model=model,
+                agent_name=agent_name,
+                agent_version=version,
+                operation_name="invoke_agent",
+                input_tokens=1000,
+                output_tokens=500,
+            )
+            for _ in range(2)
+        ],
+    )
+    per_span = 1000 * _PROMPT_COST + 500 * _COMPLETION_COST
+
+    res = ch_server.agent_agents_query(
+        AgentsQueryReq(project_id=project_id, include_costs=True)
+    )
+    agent = next(a for a in res.agents if a.agent_name == agent_name)
+    assert agent.total_cost == pytest.approx(2 * per_span)
+
+    # Without include_costs, total_cost stays None.
+    res_no_cost = ch_server.agent_agents_query(AgentsQueryReq(project_id=project_id))
+    agent_no_cost = next(
+        a for a in res_no_cost.agents if a.agent_name == agent_name
+    )
+    assert agent_no_cost.total_cost is None
+
+    versions = ch_server.agent_versions_query(
+        AgentVersionsQueryReq(
+            project_id=project_id, agent_name=agent_name, include_costs=True
+        )
+    )
+    v = next(x for x in versions.versions if x.agent_version == version)
+    assert v.total_cost == pytest.approx(2 * per_span)

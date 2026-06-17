@@ -72,6 +72,7 @@ from weave.trace_server.agents.types import (
 )
 from weave.trace_server.clickhouse.utilities import insert_with_empty_query_retry
 from weave.trace_server.datadog import record_db_insert
+from weave.trace_server.interface.query import Query
 from weave.trace_server.opentelemetry.genai_extraction import extract_genai_span
 from weave.trace_server.opentelemetry.helpers import AttributePathConflictError
 from weave.trace_server.opentelemetry.python_spans import Resource, Span
@@ -393,6 +394,12 @@ class AgentQueryHandler:
             )
             for r in rows
         ]
+        if req.include_costs and agents:
+            cost_map = self._grouped_cost_map(
+                req.project_id, "agent_name", [a.agent_name for a in agents]
+            )
+            for agent in agents:
+                agent.total_cost = cost_map.get(agent.agent_name)
         return AgentsQueryRes(agents=agents, total_count=total)
 
     def agent_versions_query(self, req: AgentVersionsQueryReq) -> AgentVersionsQueryRes:
@@ -409,7 +416,62 @@ class AgentQueryHandler:
             )
             for r in rows
         ]
+        if req.include_costs and versions:
+            cost_map = self._grouped_cost_map(
+                req.project_id,
+                "agent_version",
+                [v.agent_version for v in versions],
+                extra_exprs=[
+                    {
+                        "$eq": [
+                            {"$getField": "agent_name"},
+                            {"$literal": req.agent_name},
+                        ]
+                    }
+                ],
+            )
+            for version in versions:
+                version.total_cost = cost_map.get(version.agent_version)
         return AgentVersionsQueryRes(versions=versions, total_count=total)
+
+    def _grouped_cost_map(
+        self,
+        project_id: str,
+        field: str,
+        values: list[str],
+        *,
+        extra_exprs: list[dict[str, Any]] | None = None,
+    ) -> dict[str, float]:
+        """Map each `field` value to its summed span cost (USD).
+
+        The agents / agent_versions materialized views don't store cost, so this
+        runs a supplementary cost-augmented grouped spans query scoped to the
+        `values` on the current page and returns {value: total_cost} for the
+        priced ones. All-time (no time filter), matching the AMT aggregates.
+        """
+        names = [v for v in values if v]
+        if not names:
+            return {}
+        conditions: list[dict[str, Any]] = [
+            {"$in": [{"$getField": field}, [{"$literal": v} for v in names]]}
+        ]
+        if extra_exprs:
+            conditions.extend(extra_exprs)
+        expr = conditions[0] if len(conditions) == 1 else {"$and": conditions}
+        cost_req = AgentSpansQueryReq(
+            project_id=project_id,
+            query=Query.model_validate({"$expr": expr}),
+            group_by=[AgentGroupByRef(source="column", key=field)],
+            include_costs=True,
+            limit=len(names),
+        )
+        res = self.spans_query(cost_req)
+        out: dict[str, float] = {}
+        for group in res.groups:
+            key = group.group_keys.get(field)
+            if isinstance(key, str) and group.total_cost is not None:
+                out[key] = group.total_cost
+        return out
 
     # ------------------------------------------------------------------
     # Message search
@@ -526,6 +588,11 @@ class AgentQueryHandler:
             if trace_spans
         ]
 
+        conversation_cost: float | None = None
+        for turn in turns:
+            if turn.total_cost is not None:
+                conversation_cost = (conversation_cost or 0.0) + turn.total_cost
+
         res = AgentConversationChatRes(
             conversation_id=req.conversation_id,
             turns=turns,
@@ -533,6 +600,7 @@ class AgentQueryHandler:
             has_more=req.offset + len(turns) < total_turns,
             limit=req.limit,
             offset=req.offset,
+            total_cost=conversation_cost,
         )
 
         if req.include_feedback:

@@ -894,6 +894,11 @@ class AgentChatAssistantMessage(BaseModel):
     reasoning_tokens: int | None = None
     input_tokens: int | None = None
     output_tokens: int | None = None
+    # Query-time costs (USD) for this message's span (or, for aggregated agent
+    # turns, summed across the subtree). None when the model has no price.
+    input_cost: float | None = None
+    output_cost: float | None = None
+    total_cost: float | None = None
     duration_ms: int | None = None
     status: StatusCodeLiteral | None = None
     content_refs: list[str] = Field(default_factory=list)
@@ -1008,6 +1013,9 @@ class AgentTraceChatRes(BaseModel):
             "This is not a sum of child span durations."
         ),
     )
+    # Summed query-time cost (USD) across all spans in the trace. Unlike
+    # duration, this IS a sum across spans. None when no span had a price.
+    total_cost: float | None = None
     messages: list[AgentChatMessage] = Field(default_factory=list)
     feedback: list[dict[str, Any]] | None = None
 
@@ -1050,6 +1058,9 @@ class AgentConversationChatRes(BaseModel):
     has_more: bool = False
     limit: int = MAX_CONVERSATION_CHAT_TURNS
     offset: int = 0
+    # Summed query-time cost (USD) across the returned turns. None when no turn
+    # had a priced span.
+    total_cost: float | None = None
     feedback: list[dict[str, Any]] | None = None
 
 
@@ -1066,6 +1077,11 @@ class AgentSchema(BaseModel):
     error_count: int
     first_seen: datetime.datetime | None
     last_seen: datetime.datetime | None
+    # Summed query-time cost (USD), populated only when the query sets
+    # include_costs. The agents/agent_versions materialized views don't store
+    # cost, so the handler fills this from a supplementary grouped spans query.
+    # None when costs weren't requested or no span had a price.
+    total_cost: float | None = None
 
 
 class AgentsQueryFilters(BaseModel):
@@ -1084,6 +1100,9 @@ class AgentsQueryReq(BaseModel):
         default=DEFAULT_AGENT_QUERY_LIMIT, ge=0, le=MAX_AGENT_QUERY_LIMIT
     )
     offset: int = Field(default=0, ge=0)
+    # When true, fill AgentSchema.total_cost from a supplementary grouped spans
+    # cost query (the agents materialized view has no cost column).
+    include_costs: bool = False
 
 
 class AgentsQueryRes(BaseModel):
@@ -1114,6 +1133,9 @@ class AgentVersionsQueryReq(BaseModel):
         default=DEFAULT_AGENT_QUERY_LIMIT, ge=0, le=MAX_AGENT_QUERY_LIMIT
     )
     offset: int = Field(default=0, ge=0)
+    # When true, fill AgentVersionSchema.total_cost from a supplementary grouped
+    # spans cost query (the agent_versions materialized view has no cost column).
+    include_costs: bool = False
 
 
 class AgentVersionsQueryRes(BaseModel):

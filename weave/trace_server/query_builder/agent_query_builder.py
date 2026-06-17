@@ -332,6 +332,9 @@ SPANS_LIST_COLS: str = _projection(_SPANS_LIST_FIELD_NAMES)
 # Per-span cost columns, projected only when the caller sets `include_costs`.
 # These are computed by the cost-augmented spans source, not stored columns.
 SPANS_COST_COLS: str = _projection(list(COST_COLUMN_NAMES))
+QUALIFIED_SPANS_COST_COLS: str = _projection(
+    list(COST_COLUMN_NAMES), table_alias="s"
+)
 _SPAN_COST_SORTABLE_COLS: frozenset[str] = frozenset(COST_COLUMN_NAMES)
 
 # Detail-only fields: heavy text/array payloads. Included only when the
@@ -1445,8 +1448,11 @@ def make_trace_detail_spans_query(
     """
     pid = pb.add(project_id, param_type="String")
     tid = pb.add(trace_id, param_type="String")
+    # Always cost-augmented: the chat/detail views render per-message and
+    # per-trace cost, and this is a single-trace fetch so the price JOIN is cheap.
+    source = cost_augmented_source_sql(pb, project_id)
     return f"""
-        SELECT {CHAT_VIEW_COLS} FROM spans s
+        SELECT {CHAT_VIEW_COLS}, {SPANS_COST_COLS} FROM {source} s
         WHERE {_project_filter_sql("s.project_id", pid)}
           AND s.trace_id = {tid}
         ORDER BY s.started_at ASC
@@ -1576,9 +1582,12 @@ def make_conversation_chat_spans_query(
     cid = pb.add(req.conversation_id, param_type="String")
     limit_slot = pb.add(req.limit, param_type="UInt64")
     offset_slot = pb.add(req.offset, param_type="UInt64")
+    # Always cost-augmented so the multi-turn chat view can render per-message
+    # and per-turn cost; bounded to one conversation's turns, so cheap.
+    source = cost_augmented_source_sql(pb, req.project_id)
     return f"""
-        SELECT {QUALIFIED_CHAT_VIEW_COLS}
-        FROM spans s
+        SELECT {QUALIFIED_CHAT_VIEW_COLS}, {QUALIFIED_SPANS_COST_COLS}
+        FROM {source} s
         INNER JOIN (
             SELECT trace_id, min(started_at) AS turn_started_at
             FROM spans
